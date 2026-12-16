@@ -274,12 +274,101 @@ a{color:inherit;}
 .pitem .ex{font-size:13px;margin-top:4px;color:var(--ink);}
 .pitem .ex span{color:var(--ink-soft);font-size:11.5px;display:block;}
 
+/* ---------- portal (login, professor, aluno) ---------- */
+.plogin{max-width:420px;margin:0 auto;}
+.plogin h2{margin-bottom:4px;}
+.plinks{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;}
+.pcampo{display:block;font-size:12.5px;color:var(--ink-soft);margin-bottom:12px;}
+.pcampo input,.pcampo select,.pcampo textarea{
+  display:block;width:100%;margin-top:5px;padding:10px 12px;font-size:14.5px;border-radius:8px;
+  border:1px solid var(--line);background:#fff;color:var(--ink);font-family:var(--font-body);
+}
+.pcampo textarea{resize:vertical;line-height:1.5;}
+.pcampo input:focus-visible,.pcampo select:focus-visible,.pcampo textarea:focus-visible{outline:3px solid var(--indigo);outline-offset:1px;}
+.pduas{display:grid;grid-template-columns:1fr 1fr;gap:0 12px;}
+@media(max-width:520px){.pduas{grid-template-columns:1fr;}}
+.cta.pcurto{width:auto;padding:11px 22px;}
+.pabas{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;}
+.pabas button{
+  font-family:var(--font-mono);font-size:12px;padding:8px 12px;border-radius:6px;
+  border:1px solid var(--line);background:var(--paper);color:var(--ink-soft);
+}
+.pabas button.ativa{background:var(--ink);color:var(--paper);border-color:var(--ink);}
+.panel + .panel, .panel + .modcard, .rowbtns + .panel{margin-top:14px;}
+.panel h3{font-size:16px;margin-bottom:12px;}
+.paviso{display:flex;gap:10px;align-items:flex-start;justify-content:space-between;padding:12px 14px;border-radius:9px;font-size:13.5px;margin-bottom:14px;line-height:1.5;}
+.paviso.ok{background:var(--moss-soft);color:var(--moss);}
+.paviso.erro{background:var(--hanko-soft);color:var(--hanko);}
+.paviso code{font-family:var(--font-mono);font-size:14px;background:#fff;padding:1px 6px;border-radius:4px;color:var(--ink);}
+.pfechar{background:transparent;color:inherit;font-size:18px;line-height:1;padding:0 4px;}
+.pnovo{margin-bottom:14px;}
+.pnovo summary{cursor:pointer;font-weight:700;font-size:14px;padding:4px 0 12px;color:var(--indigo);}
+.plista{display:flex;flex-direction:column;gap:8px;}
+.pitemlista{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;text-align:left;width:100%;
+  padding:12px 14px;border-radius:9px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font-size:14px;
+}
+button.pitemlista:hover{border-color:var(--indigo);background:var(--card);}
+.pitemlista.pestatico{flex-wrap:wrap;}
+.pseta{color:var(--ink-soft);font-family:var(--font-mono);}
+.pmeta{font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);margin-top:2px;}
+span.pmeta{margin-top:0;}
+.pacoes{margin:6px 0 0;gap:6px;}
+.pperigo{color:var(--hanko);}
+.pcabeca{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:6px;}
+.pcabeca .rowbtns{margin-bottom:0;}
+.ptexto{white-space:pre-wrap;font-size:14px;line-height:1.6;margin:10px 0 14px;}
+.pbtn{
+  display:inline-block;text-decoration:none;padding:10px 16px;border-radius:8px;font-weight:700;font-size:14px;
+  background:var(--indigo);color:#fff;
+}
+.pbtn:hover{background:var(--ink);}
+a.smallbtn{text-decoration:none;}
+.ptipo{
+  display:inline-block;font-family:var(--font-mono);font-size:10px;letter-spacing:.05em;text-transform:uppercase;
+  padding:2px 7px;border-radius:20px;margin-bottom:4px;
+}
+.ptipo.atividade{background:var(--indigo-soft);color:var(--indigo);}
+.ptipo.tarefa{background:var(--moss-soft);color:var(--moss);}
+.ptipo.prova{background:var(--hanko-soft);color:var(--hanko);}
+.psit{font-family:var(--font-mono);font-size:10.5px;padding:3px 9px;border-radius:20px;white-space:nowrap;}
+.psit.ok{background:var(--moss-soft);color:var(--moss);}
+.psit.mid{background:var(--kohaku-soft);color:var(--kohaku);}
+.psit.no{background:var(--hanko-soft);color:var(--hanko);}
+.psit.pend{background:var(--paper-2);color:var(--ink);}
+.pchecks{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:6px 14px;margin-bottom:14px;font-size:14px;}
+.pchecks[hidden]{display:none;}
+.pradio{font-size:14px;display:flex;align-items:center;gap:6px;}
+.ptabelawrap{overflow-x:auto;margin-bottom:6px;}
+.ptabela{border-collapse:collapse;width:100%;font-size:13px;}
+.ptabela th,.ptabela td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;}
+.ptabela th{font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);font-weight:600;}
+.ptabela .ptipo{margin:0;}
+.pclicavel{cursor:pointer;}
+.pclicavel:hover{background:var(--paper);}
+.pentrega{border-top:1px solid var(--line);padding:12px 0 4px;}
+.presposta{white-space:pre-wrap;background:#fff;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px;margin:8px 0;max-height:260px;overflow:auto;}
+.pnota{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;}
+.pnota .pcampo{width:130px;margin-bottom:8px;}
+.pnota .smallbtn{margin-bottom:8px;padding:10px 14px;}
+.pcresce{flex:1;min-width:0;}
+.pnota .pcampo.pcresce{width:auto;min-width:180px;}
+.paula{display:flex;gap:14px;padding:12px 0;border-bottom:1px dashed var(--line);font-size:14px;}
+.paula:last-child{border-bottom:none;}
+.paula.agora{background:var(--kohaku-soft);margin:0 -10px;padding:12px 10px;border-radius:8px;}
+.pquando{display:flex;flex-direction:column;min-width:58px;font-family:var(--font-mono);}
+.pquando b{font-size:15px;}
+.pquando span{font-size:10.5px;color:var(--ink-soft);}
+.pdestaque{background:linear-gradient(135deg,var(--indigo-soft),var(--card) 70%);}
+.pdestaque h2{margin:4px 0;}
+
 footer{text-align:center;margin-top:34px;font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);}
 </style>
 </head>
 <body>
 <div id="app"></div>
 
+<script src="portal.js"></script>
 <script>
 /* ============================================================
    DADOS — extraídos da apostila de vocabulário Minna no Nihongo I
@@ -851,6 +940,7 @@ function renderHome(){
   return `
   <div class="top">
     <div class="brand"><div class="seal">日</div><div><h1>みんなの学習</h1><div class="sub">companion baseado no Minna no Nihongo I</div></div></div>
+    ${portalTopoBtn()}
   </div>
   <div class="stats-strip">
     <div class="stat"><b>${STATS.reviews}</b>cartões revisados</div>
@@ -1197,7 +1287,8 @@ function renderVocabCatalog(){
 function render(){
   strokeSvgCounter = 0;
   const app = document.getElementById('app');
-  if(view==='home') app.innerHTML = renderHome();
+  if(view.startsWith('p-')) app.innerHTML = renderPortal();
+  else if(view==='home') app.innerHTML = renderHome();
   else if(view==='select' && currentModule==='kana') app.innerHTML = renderKanaSelect();
   else if(view==='select' && currentModule==='vocab') app.innerHTML = renderVocabSelect();
   else if(view==='select' && currentModule==='particles') app.innerHTML = renderParticlesSelect();
@@ -1244,6 +1335,7 @@ window.sel = sel;
 
 (async function init(){
   await loadProgress();
+  await iniciarPortal();
   render();
 })();
 </script>

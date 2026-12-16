@@ -1,1 +1,5 @@
 /src-tauri/target
+server/*.db
+server/*.db-wal
+server/*.db-shm
+__pycache__/
