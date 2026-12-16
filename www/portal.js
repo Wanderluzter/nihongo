@@ -13,6 +13,7 @@ const P = {
   d: {},             // dados carregados da aba
   carregando: false,
   aviso: null,       // {tipo:'ok'|'erro', html}
+  treinoTurma: null, // turma escolhida na aba Treino (professor)
 };
 window.P = P;
 
@@ -90,6 +91,12 @@ async function api(metodo, caminho, corpo){
     view = 'p-login'; render();
     throw new Error(dados.erro||'Sessão encerrada.');
   }
+  if(r.status===403 && dados.codigo==='trocar_senha' && P.usuario){
+    // O servidor exige trocar a senha temporária antes de qualquer outra coisa.
+    P.usuario.trocar_senha = true;
+    view = 'p-senha'; render();
+    throw new Error(dados.erro||'Troque a senha temporária.');
+  }
   if(!r.ok) throw new Error(dados.erro || ('Erro '+r.status));
   return dados;
 }
@@ -97,6 +104,12 @@ async function api(metodo, caminho, corpo){
 function sairLocal(){
   localStorage.removeItem(CHAVE_TOKEN);
   P.usuario = null; P.d = {}; P.det = null; P.editando = null; P.aba = null;
+  loadProgress(); // volta ao progresso de quem estuda sem entrar
+}
+
+/* Depois de entrar (e de trocar a senha temporária, se for o caso). */
+function aoEntrar(){
+  if(P.usuario && P.usuario.papel==='aluno') carregarTreinoAluno();
 }
 
 /* ---------- navegação ---------- */
@@ -108,6 +121,7 @@ async function iniciarPortal(){
     if(P.usuario.trocar_senha){ view = 'p-senha'; return; }
     view = 'p-painel';
     P.aba = P.usuario.papel==='professor' ? 'turmas' : 'inicio';
+    aoEntrar();
     await carregar(false);
   }catch(e){
     if(view!=='p-login'){ view = 'p-login'; erro(e); }
@@ -149,6 +163,7 @@ async function carregar(redesenhar=true){
 async function carregarDados(){
   const g = c=>api('GET', c);
   if(P.usuario.papel==='professor'){
+    if(P.det && P.det.tipo==='treino-aluno') return {treinoAluno: await g(`/api/treino/alunos/${P.det.id}`)};
     if(P.det && P.det.tipo==='turma'){
       const [t, al, bol, au] = await Promise.all([g(`/api/turmas/${P.det.id}`), g('/api/alunos'), g(`/api/turmas/${P.det.id}/boletim`), g('/api/aulas')]);
       return {turma:t.turma, alunos:al.alunos, boletim:bol, aulas:au.aulas.filter(a=>a.turma_id===P.det.id)};
@@ -169,6 +184,12 @@ async function carregarDados(){
     if(P.aba==='cronograma'){
       const [a, t] = await Promise.all([g('/api/aulas'), g('/api/turmas')]);
       return {aulas:a.aulas, turmas:t.turmas};
+    }
+    if(P.aba==='treino'){
+      const turmas = (await g('/api/turmas')).turmas;
+      if(!turmas.some(t=>t.id===P.treinoTurma)) P.treinoTurma = turmas.length ? turmas[0].id : null;
+      const treino = P.treinoTurma==null ? null : await g(`/api/treino/turmas/${P.treinoTurma}`);
+      return {treinoTurmas:turmas, treino};
     }
     return {};
   }
@@ -202,6 +223,7 @@ P.entrar = async function(form){
     localStorage.setItem(CHAVE_TOKEN, r.token);
     P.usuario = r.usuario; P.aviso = null;
     if(P.usuario.trocar_senha){ view='p-senha'; render(); return; }
+    aoEntrar();
     P.ir(P.usuario.papel==='professor' ? 'turmas' : 'inicio');
   }catch(e){
     erro(e); render();
@@ -210,6 +232,7 @@ P.entrar = async function(form){
 P.mostrarServidor = function(){ P.verServidor = true; render(); };
 P.estudarSemEntrar = function(){ P.aviso = null; view='home'; render(); };
 P.sair = async function(){
+  try{ await enviarTreino(); }catch(e){}
   try{ await api('POST','/api/logout',{}); }catch(e){}
   sairLocal(); P.aviso = null; view='p-login'; render();
 };
@@ -220,7 +243,7 @@ P.trocarSenha = async function(form){
     await api('POST','/api/eu/senha',{atual:f.atual, nova:f.nova});
     P.usuario.trocar_senha = false;
     avisar('ok','Senha trocada.');
-    if(view==='p-senha') P.ir(P.usuario.papel==='professor' ? 'turmas' : 'inicio');
+    if(view==='p-senha'){ aoEntrar(); P.ir(P.usuario.papel==='professor' ? 'turmas' : 'inicio'); }
     else render();
   }catch(e){ erro(e); render(); }
 };
@@ -279,7 +302,7 @@ function renderPortal(){
   if(view==='p-senha') return renderSenhaObrigatoria();
   const prof = P.usuario.papel==='professor';
   const abas = prof
-    ? [['turmas','Turmas'],['alunos','Alunos'],['atividades','Atividades e notas'],['cronograma','Cronograma'],['conta','Conta'],['estudar','Estudar']]
+    ? [['turmas','Turmas'],['alunos','Alunos'],['atividades','Atividades e notas'],['treino','Treino'],['cronograma','Cronograma'],['conta','Conta'],['estudar','Estudar']]
     : [['inicio','Início'],['atividades','Atividades'],['notas','Notas'],['cronograma','Cronograma'],['conta','Conta'],['estudar','Estudar']];
   let corpo;
   if(P.carregando && !Object.keys(P.d).length) corpo = '<div class="desc">Carregando…</div>';
@@ -311,6 +334,8 @@ window.irPainel = irPainel;
 function renderProfessor(){
   if(P.det && P.det.tipo==='turma' && P.d.turma) return profTurma();
   if(P.det && P.det.tipo==='atividade' && P.d.atividade) return profAtividade();
+  if(P.det && P.det.tipo==='treino-aluno' && P.d.treinoAluno) return profTreinoAluno();
+  if(P.aba==='treino' && P.d.treinoTurmas) return profTreino();
   if(P.aba==='turmas' && P.d.turmas) return profTurmas();
   if(P.aba==='alunos' && P.d.alunos) return profAlunos();
   if(P.aba==='atividades' && P.d.atividades) return profAtividades();
@@ -370,6 +395,7 @@ function profTurma(){
       <button class="smallbtn pperigo" onclick="P.excluirTurma(${t.id}, this.dataset.nome)" data-nome="${h(t.nome)}">Excluir</button></div></div>
     ${t.descricao?`<p class="ptexto">${h(t.descricao)}</p>`:''}
     <div class="rowbtns">${linkBtn(t.link_aula,'🎥 Link da aula')}${linkBtn(t.link_chat,'💬 Chat do grupo')}
+      <button class="smallbtn" onclick="P.verTreinoTurma(${t.id})">📈 Treino da turma</button>
       ${!t.link_aula&&!t.link_chat?'<span class="pmeta">Sem links. Use Editar para adicionar o link da aula e do Discord.</span>':''}</div>`}
   </div>
 
@@ -733,7 +759,7 @@ function alunoInicio(){
   </div>
 
   <button class="modcard mod-mix" style="width:100%" onclick="P.ir('estudar')">
-    <div class="tab">全</div><h3>Estudar</h3><p>Hiragana, katakana, vocabulário das lições e partículas.</p>
+    <div class="tab">全</div><h3>Estudar</h3><p>Hiragana, katakana, vocabulário das lições e partículas. Seu treino fica salvo na sua conta, e o professor acompanha o que você praticou.</p>
   </button>`;
 }
 
@@ -816,5 +842,272 @@ function alunoCronograma(){
   <div class="panel">
     ${futuras.length ? listaAulasPorDia(futuras, false) : '<div class="desc">Nenhuma aula marcada por enquanto.</div>'}
     ${passadas.length?`<details class="pnovo"><summary>Aulas passadas (${passadas.length})</summary>${listaAulasPorDia(passadas, false)}</details>`:''}
+  </div>`;
+}
+
+/* ============================================================
+   TREINO NO SERVIDOR
+   O aluno logado tem o progresso guardado no servidor. Cada resposta entra numa
+   fila neste navegador e vai em lotes; se a internet cair, a fila espera.
+   Quem estuda sem entrar continua só com o progresso local.
+   ============================================================ */
+function alunoLogado(){ return !!(P.usuario && P.usuario.papel==='aluno' && !P.usuario.trocar_senha); }
+
+/* Chave do localStorage: cada aluno logado tem a sua cópia; sem login (ou antes de trocar
+   a senha temporária), a de sempre. */
+function chaveProgresso(base){
+  return alunoLogado() ? base+'-u'+P.usuario.id : base;
+}
+const chaveFila = ()=>'nihongo-treino-fila-u'+P.usuario.id;
+const chaveEnvio = ()=>'nihongo-treino-envio-u'+P.usuario.id;
+function lerJson(chave, padrao){
+  try{ const v = localStorage.getItem(chave); return v ? JSON.parse(v) : padrao; }catch(e){ return padrao; }
+}
+function gravarJson(chave, v){
+  try{ if(v==null) localStorage.removeItem(chave); else localStorage.setItem(chave, JSON.stringify(v)); }catch(e){}
+}
+function diaLocal(){
+  const d = new Date();
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function novoLote(){
+  const b = new Uint8Array(16);
+  (window.crypto||{}).getRandomValues ? crypto.getRandomValues(b) : b.forEach((_,i)=>b[i]=Math.random()*256);
+  return [...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+
+const TREINO_LOTE = 200;
+let treinoTimer = null, treinoEnviando = null;
+
+function registrarTreino(it, resultado){
+  if(!alunoLogado()) return;
+  const r = {item:it.id, modulo:it.module, resultado, caixa:getBox(it.id), dia:diaLocal()};
+  if(it.module==='vocab') r.licao = it.licao;
+  const fila = lerJson(chaveFila(), []);
+  fila.push(r);
+  gravarJson(chaveFila(), fila);
+  clearTimeout(treinoTimer);
+  if(fila.length>=20) enviarTreino();
+  else treinoTimer = setTimeout(()=>enviarTreino(), 3000);
+}
+
+/* Envia o que estiver na fila. Cada lote leva um código; se a resposta se perder
+   e o lote for reenviado, o servidor reconhece e não conta duas vezes. */
+function enviarTreino(keepalive){
+  if(!alunoLogado()) return Promise.resolve();
+  clearTimeout(treinoTimer);
+  if(treinoEnviando && !keepalive) return treinoEnviando;
+  const base = apiBase(), token = localStorage.getItem(CHAVE_TOKEN);
+  if(base===null || !token) return Promise.resolve();
+  const usuarioId = P.usuario.id;
+  treinoEnviando = (async ()=>{
+    for(let voltas=0; voltas<50; voltas++){
+      if(!P.usuario || P.usuario.id!==usuarioId) return;
+      let envio = lerJson(chaveEnvio(), null);
+      if(!envio){
+        const fila = lerJson(chaveFila(), []);
+        if(!fila.length) return;
+        envio = {lote:novoLote(), respostas:fila.slice(0, TREINO_LOTE)};
+        gravarJson(chaveEnvio(), envio);
+        gravarJson(chaveFila(), fila.slice(TREINO_LOTE));
+      }
+      let r;
+      try{
+        r = await fetch(base+'/api/treino', {method:'POST', keepalive:!!keepalive,
+          headers:{'Content-Type':'application/json', Authorization:'Bearer '+token},
+          body:JSON.stringify(envio)});
+      }catch(e){ return; } // sem internet: tenta de novo na próxima resposta
+      if(r.ok || r.status===400) gravarJson(chaveEnvio(), null); // 400: lote inválido, não adianta reenviar
+      else return; // 401, 403, 429, 5xx: guarda e tenta depois
+      if(keepalive) return;
+    }
+  })().finally(()=>{ treinoEnviando = null; });
+  return treinoEnviando;
+}
+addEventListener('pagehide', ()=>enviarTreino(true));
+addEventListener('online', ()=>enviarTreino());
+
+/* Respostas que ainda não chegaram ao servidor. */
+function treinoPendente(){
+  const envio = lerJson(chaveEnvio(), null);
+  return (envio ? envio.respostas : []).concat(lerJson(chaveFila(), []));
+}
+
+/* Depois de entrar: mostra a cópia local na hora e depois traz o que está no servidor. */
+async function carregarTreinoAluno(){
+  await loadProgress();
+  if(view!=='practice') render();
+  let srv;
+  try{ srv = await api('GET', '/api/treino/meu'); }catch(e){ return; }
+  if(!alunoLogado()) return;
+  const pend = treinoPendente();
+  BOXES = Object.assign({}, srv.caixas);
+  pend.forEach(r=>{ BOXES[r.item] = r.caixa; });
+  STATS = {reviews: srv.revisoes + pend.length, stamps: srv.acertos + pend.filter(r=>r.resultado==='certo').length};
+  saveProgress();
+  if(view!=='practice') render();
+  enviarTreino();
+}
+
+function avisoTreinoSalvo(){
+  if(!alunoLogado()) return '';
+  return '<div class="pmeta" style="margin-top:10px">Seu treino fica salvo na sua conta, e o professor acompanha o que você praticou.</div>';
+}
+
+/* ---------- professor: o que os alunos treinaram ---------- */
+/* Totais calculados na hora: este arquivo carrega antes das listas do app. */
+let TOTAL_LICAO = null, TOTAL_KANA = 0, TOTAL_PARTICULAS = 0;
+function totaisTreino(){
+  if(TOTAL_LICAO) return;
+  TOTAL_LICAO = {};
+  VOCAB.forEach(v=>{ TOTAL_LICAO[v.lesson] = (TOTAL_LICAO[v.lesson]||0)+1; });
+  TOTAL_KANA = HIRAGANA.length + KATAKANA.length;
+  TOTAL_PARTICULAS = PARTICLES.reduce((s,p)=>s+p.ex.length, 0);
+}
+
+/* O servidor guarda só o código do item; o nome vem das listas do app. */
+function nomeItem(id){
+  let m = /^k-(hira|kata)-(.+)$/.exec(id);
+  if(m){
+    const k = (m[1]==='hira'?HIRAGANA:KATAKANA).find(x=>x[0]===m[2]);
+    return {texto:m[2], extra:(k?k[1]+' · ':'')+(m[1]==='hira'?'hiragana':'katakana')};
+  }
+  m = /^v(\d+)$/.exec(id);
+  if(m){
+    const v = VOCAB[Number(m[1])];
+    return v ? {texto:v.term, extra:v.t+' · lição '+v.lesson} : {texto:id, extra:'vocabulário'};
+  }
+  m = /^p-(\d+)-(\d+)$/.exec(id);
+  if(m){
+    const p = PARTICLES[Number(m[1])], e = p && p.ex[Number(m[2])];
+    return e ? {texto:e[0].replace('___', '［'+p.p+'］'), extra:'partícula '+p.p} : {texto:id, extra:'partícula'};
+  }
+  return {texto:id, extra:''};
+}
+function pctAcerto(t){
+  const n = t.acertos + t.quase + t.erros;
+  return n ? Math.round(t.acertos/n*100)+'%' : '—';
+}
+function quandoTreinou(iso){
+  if(!iso) return 'nunca';
+  const dias = Math.floor((Date.now()-new Date(iso).getTime())/86400000);
+  return dias<=0 ? 'hoje' : dias===1 ? 'ontem' : `há ${dias} dias`;
+}
+function somaVocab(grupos){
+  let d = 0, v = 0;
+  Object.keys(grupos).forEach(k=>{ if(/^\d+$/.test(k)){ d += grupos[k].dominados; v += grupos[k].vistos; } });
+  return {dominados:d, vistos:v};
+}
+function celulaLicao(g, total){
+  if(!g) return '<td class="tcel">·</td>';
+  const frac = total ? g.dominados/total : 0;
+  const nivel = frac>=0.8 ? 4 : frac>=0.5 ? 3 : frac>=0.2 ? 2 : 1;
+  return `<td class="tcel n${nivel}" title="${g.dominados} de ${total} dominadas · ${g.vistos} já vistas · ${g.erros} erro${g.erros===1?'':'s'}">${g.dominados}/${total}</td>`;
+}
+function licoesComTreino(alunos){
+  const s = new Set();
+  alunos.forEach(a=>Object.keys(a.treino.grupos).forEach(k=>{ if(/^\d+$/.test(k)) s.add(Number(k)); }));
+  return [...s].sort((a,b)=>a-b);
+}
+function listaMaisErradas(itens, comAlunos){
+  if(!itens.length) return '<div class="desc">Ninguém errou nada ainda. Quando errarem, aparece aqui.</div>';
+  return `<div class="ptabelawrap"><table class="ptabela">
+    <thead><tr><th>Item</th><th>Erros</th><th>Quase</th><th>Acertos</th>${comAlunos?'<th>Alunos</th>':'<th>Caixa</th>'}</tr></thead>
+    <tbody>${itens.map(i=>{ const n = nomeItem(i.item); return `<tr>
+      <td><span class="tjp">${h(n.texto)}</span> <span class="pmeta">${h(n.extra)}</span></td>
+      <td><b>${i.erros}</b></td><td>${i.quase}</td><td>${i.acertos}</td>
+      <td>${comAlunos ? i.alunos : i.caixa+'/5'}</td></tr>`; }).join('')}</tbody></table></div>`;
+}
+
+P.verTreinoTurma = function(id){ P.treinoTurma = id; P.ir('treino'); };
+P.escolherTreinoTurma = function(id){ P.treinoTurma = id; carregar(); };
+
+function profTreino(){
+  totaisTreino();
+  const {treinoTurmas:turmas, treino} = P.d;
+  if(!turmas.length) return '<div class="panel"><div class="desc">Crie uma turma e coloque alunos nela para acompanhar o treino.</div></div>';
+  const chips = turmas.length>1 ? `<div class="chiprow">${turmas.map(t=>chip(h(t.nome), P.treinoTurma===t.id, `P.escolherTreinoTurma(${t.id})`)).join('')}</div>` : '';
+  if(!treino) return chips+'<div class="desc">Carregando…</div>';
+  const alunos = treino.alunos;
+  if(!alunos.length) return `${chips}<div class="panel"><h2>${h(treino.turma.nome)}</h2><div class="desc">A turma ainda não tem alunos.</div></div>`;
+  const licoes = licoesComTreino(alunos);
+  return `
+  ${chips}
+  <div class="panel">
+    <h2>Treino · ${h(treino.turma.nome)}</h2>
+    <div class="desc">O que cada aluno praticou na área Estudar, entrando com a própria conta. Toque no nome para ver os detalhes.</div>
+    <div class="ptabelawrap"><table class="ptabela">
+      <thead><tr><th>Aluno</th><th>Último treino</th><th>Dias (7 / 30)</th><th>Respostas 7 dias</th><th>Acerto</th><th>Vocabulário dominado</th><th>Kana</th><th>Partículas</th></tr></thead>
+      <tbody>${alunos.map(a=>{ const t = a.treino, v = somaVocab(t.grupos), k = t.grupos.kana, p = t.grupos.particulas; return `<tr>
+        <td><a href="#" onclick="P.abrir('treino-aluno', ${a.id});return false"><b>${h(a.nome)}</b></a></td>
+        <td>${quandoTreinou(t.ultima_em)}</td>
+        <td>${t.dias_7} / ${t.dias_30}</td>
+        <td>${t.revisoes_7}</td>
+        <td>${pctAcerto(t)}</td>
+        <td>${v.dominados}<span class="pmeta"> de ${v.vistos} vistas</span></td>
+        <td>${k?k.dominados:0}<span class="pmeta">/${TOTAL_KANA}</span></td>
+        <td>${p?p.dominados:0}<span class="pmeta">/${TOTAL_PARTICULAS}</span></td></tr>`; }).join('')}</tbody></table></div>
+    <div class="pmeta">Dominado = acertou várias vezes seguidas (caixa 4 ou 5 de 5). Acerto = respostas certas ÷ todas as respostas.</div>
+  </div>
+
+  <div class="panel">
+    <h3>Vocabulário por lição</h3>
+    ${licoes.length ? `<div class="ptabelawrap"><table class="ptabela tmapa">
+      <thead><tr><th>Aluno</th>${licoes.map(l=>`<th>L${l}</th>`).join('')}</tr></thead>
+      <tbody>${alunos.map(a=>`<tr><td>${h(a.nome)}</td>${licoes.map(l=>celulaLicao(a.treino.grupos[l], TOTAL_LICAO[l])).join('')}</tr>`).join('')}</tbody></table></div>
+      <div class="pmeta">Palavras dominadas ÷ palavras da lição. Mais escuro = mais dominada. Passe o dedo ou o mouse para ver os erros.</div>`
+    : '<div class="desc">Ninguém da turma treinou vocabulário ainda.</div>'}
+  </div>
+
+  <div class="panel">
+    <h3>O que a turma mais erra</h3>
+    ${listaMaisErradas(treino.mais_erradas, true)}
+  </div>`;
+}
+
+function profTreinoAluno(){
+  totaisTreino();
+  const {aluno, treino:t, mais_erradas, dias} = P.d.treinoAluno;
+  const porDia = {}; dias.forEach(d=>porDia[d.dia]=d);
+  const tira = [];
+  for(let i=29;i>=0;i--){
+    const d = new Date(Date.now()-i*86400000);
+    const k = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    const x = porDia[k], n = x ? x.revisoes : 0;
+    const nivel = n===0 ? 0 : n<10 ? 1 : n<30 ? 2 : n<60 ? 3 : 4;
+    tira.push(`<span class="tdia n${nivel}" title="${fmtData(k+'T12:00:00')}: ${n} resposta${n===1?'':'s'}${x?', '+x.acertos+' certas':''}"></span>`);
+  }
+  const licoes = Object.keys(t.grupos).filter(k=>/^\d+$/.test(k)).map(Number).sort((a,b)=>a-b);
+  const linha = (nome, g, total)=>`<tr><td>${nome}</td><td>${g.dominados}<span class="pmeta">/${total}</span></td><td>${g.vistos}</td><td>${g.acertos}</td><td>${g.quase}</td><td><b>${g.erros}</b></td><td>${pctAcerto(g)}</td></tr>`;
+  const v = somaVocab(t.grupos);
+  return `
+  <div class="rowbtns"><button class="smallbtn" onclick="P.voltar()">← Treino da turma</button></div>
+  <div class="panel">
+    <h2>${h(aluno.nome)}</h2>
+    <div class="desc">${h(aluno.usuario)}${aluno.turmas.length?' · '+aluno.turmas.map(x=>h(x.nome)).join(', '):''}</div>
+    <div class="statrow">
+      <div class="stat"><b>${quandoTreinou(t.ultima_em)}</b>último treino</div>
+      <div class="stat"><b>${t.dias_7} / ${t.dias_30}</b>dias treinando (7 / 30)</div>
+      <div class="stat"><b>${t.revisoes}</b>respostas no total</div>
+      <div class="stat"><b>${pctAcerto(t)}</b>de acerto</div>
+      <div class="stat"><b>${v.dominados}</b>palavras dominadas</div>
+    </div>
+    <div class="pmeta">Últimos 30 dias</div>
+    <div class="ttira">${tira.join('')}</div>
+  </div>
+
+  <div class="panel">
+    <h3>Por lição</h3>
+    ${t.revisoes ? `<div class="ptabelawrap"><table class="ptabela">
+      <thead><tr><th></th><th>Dominadas</th><th>Vistas</th><th>Certo</th><th>Quase</th><th>Errado</th><th>Acerto</th></tr></thead>
+      <tbody>${licoes.map(l=>linha('Lição '+l, t.grupos[l], TOTAL_LICAO[l]||0)).join('')}
+      ${t.grupos.kana?linha('Kana', t.grupos.kana, TOTAL_KANA):''}
+      ${t.grupos.particulas?linha('Partículas', t.grupos.particulas, TOTAL_PARTICULAS):''}</tbody></table></div>`
+    : '<div class="desc">Ainda não treinou entrando com a conta.</div>'}
+  </div>
+
+  <div class="panel">
+    <h3>Onde mais erra</h3>
+    ${listaMaisErradas(mais_erradas, false)}
   </div>`;
 }

@@ -16,6 +16,7 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import re
@@ -44,6 +45,22 @@ TIPOS_ARQUIVO = {
     ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2",
 }
 RE_USUARIO = re.compile(r"^[a-z0-9._-]{3,32}$")
+TEMPO_LIMITE_CONEXAO = 20  # segundos parado antes de fechar a conexão
+CONEXOES_MAX = 64          # conexões abertas ao mesmo tempo
+MODOS_PROXY = ("cloudflare", "x-forwarded-for")
+
+# Treino (prática de kana, vocabulário e partículas) salvo no servidor.
+MODULOS_TREINO = ("kana", "vocab", "particles")
+RESULTADOS_TREINO = ("certo", "quase", "errado")
+RE_ITEM_TREINO = {
+    "kana": re.compile(r"^k-(hira|kata)-[\u3040-\u30ff]{1,3}$"),
+    "vocab": re.compile(r"^v\d{1,5}$"),
+    "particles": re.compile(r"^p-\d{1,3}-\d{1,3}$"),
+}
+RE_DIA = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+RE_LOTE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+TREINO_LOTE_MAX = 500
+DOMINADO_CAIXA = 4  # caixa 4 ou 5 da repetição espaçada = item dominado (mesmo critério da tela de estudo)
 
 ESQUEMA = """
 PRAGMA foreign_keys = ON;
@@ -112,6 +129,34 @@ CREATE TABLE IF NOT EXISTS entregas (
   corrigida_em TEXT,
   PRIMARY KEY (atividade_id, aluno_id)
 );
+-- Treino: um registro por aluno e item praticado (kana, palavra ou frase de partícula).
+CREATE TABLE IF NOT EXISTS treino_itens (
+  aluno_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  item TEXT NOT NULL,
+  modulo TEXT NOT NULL CHECK (modulo IN ('kana','vocab','particles')),
+  licao INTEGER,
+  caixa INTEGER NOT NULL DEFAULT 1,
+  acertos INTEGER NOT NULL DEFAULT 0,
+  quase INTEGER NOT NULL DEFAULT 0,
+  erros INTEGER NOT NULL DEFAULT 0,
+  ultima_em TEXT NOT NULL,
+  PRIMARY KEY (aluno_id, item)
+);
+-- Treino por dia (no fuso do aparelho do aluno), para ver a frequência.
+CREATE TABLE IF NOT EXISTS treino_dias (
+  aluno_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  dia TEXT NOT NULL,
+  revisoes INTEGER NOT NULL DEFAULT 0,
+  acertos INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (aluno_id, dia)
+);
+-- Lotes já recebidos, para não contar duas vezes se o app reenviar.
+CREATE TABLE IF NOT EXISTS treino_lotes (
+  aluno_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  lote TEXT NOT NULL,
+  recebido_em TEXT NOT NULL,
+  PRIMARY KEY (aluno_id, lote)
+);
 CREATE INDEX IF NOT EXISTS idx_aulas_turma ON aulas(turma_id, inicio);
 CREATE INDEX IF NOT EXISTS idx_atividades_turma ON atividades(turma_id);
 """
@@ -128,10 +173,11 @@ def iso(dt: datetime) -> str:
 
 
 class ErroApi(Exception):
-    def __init__(self, status: int, mensagem: str):
+    def __init__(self, status: int, mensagem: str, codigo: str | None = None):
         super().__init__(mensagem)
         self.status = status
         self.mensagem = mensagem
+        self.codigo = codigo
 
 
 def hash_senha(senha: str) -> str:
@@ -302,34 +348,97 @@ class Banco:
 # ---------------------------------------------------------------- limite de tentativas de login
 
 class LimiteLogin:
-    """Bloqueia por alguns minutos depois de muitas senhas erradas seguidas."""
+    """Espera crescente depois de senhas erradas.
+
+    Conta as falhas em três chaves, cada uma com o seu limite:
+    - ("ipu", ip, usuário): quem está errando a senha de uma conta. Trava cedo.
+    - ("ip", ip): um endereço tentando muitas contas.
+    - ("u", usuário): muitas tentativas numa conta, vindas de vários endereços.
+    Passado o limite, cada nova falha dobra a espera (de ESPERA_BASE até ESPERA_MAX).
+    As falhas são esquecidas depois de JANELA segundos sem erro.
+    Assim um aluno errando a própria senha não trava a turma inteira, mesmo atrás de túnel,
+    e ninguém trava a conta de outra pessoa para sempre.
+    """
 
     JANELA = 15 * 60
-    MAX_FALHAS = 8
+    ESPERA_BASE = 30
+    ESPERA_MAX = 15 * 60
+    LIMITES = {"ipu": 5, "ip": 30, "u": 15}
 
-    def __init__(self):
-        self._falhas: dict[str, list[float]] = {}
+    def __init__(self, relogio=time.monotonic):
+        self._relogio = relogio
+        self._estado: dict[tuple, list[float]] = {}  # chave -> [falhas, última falha, bloqueado até]
         self._trava = threading.Lock()
 
-    def _recentes(self, chave: str) -> list[float]:
-        limite = time.monotonic() - self.JANELA
-        lista = [t for t in self._falhas.get(chave, []) if t > limite]
-        self._falhas[chave] = lista
-        return lista
+    @staticmethod
+    def chaves(ip: str, usuario: str) -> tuple:
+        return (("ipu", ip, usuario), ("ip", ip), ("u", usuario))
 
-    def bloqueado(self, *chaves: str) -> bool:
+    def _atual(self, chave, agora_s):
+        e = self._estado.get(chave)
+        if e and agora_s - e[1] > self.JANELA and agora_s >= e[2]:
+            del self._estado[chave]
+            return None
+        return e
+
+    def espera(self, *chaves) -> int:
+        """Segundos que ainda faltam para poder tentar de novo (0 = pode tentar)."""
         with self._trava:
-            return any(len(self._recentes(c)) >= self.MAX_FALHAS for c in chaves)
+            agora_s = self._relogio()
+            restante = 0.0
+            for c in chaves:
+                e = self._atual(c, agora_s)
+                if e:
+                    restante = max(restante, e[2] - agora_s)
+            return int(restante + 0.999)
 
-    def falhou(self, *chaves: str):
+    def falhou(self, *chaves):
+        with self._trava:
+            agora_s = self._relogio()
+            if len(self._estado) > 50_000:  # limpeza ocasional
+                for c in list(self._estado):
+                    self._atual(c, agora_s)
+            for c in chaves:
+                e = self._atual(c, agora_s) or [0, agora_s, 0.0]
+                e[0] += 1
+                e[1] = agora_s
+                limite = self.LIMITES[c[0]]
+                if e[0] >= limite:
+                    e[2] = agora_s + min(self.ESPERA_BASE * 2 ** (e[0] - limite), self.ESPERA_MAX)
+                self._estado[c] = e
+
+    def acertou(self, *chaves):
         with self._trava:
             for c in chaves:
-                self._recentes(c).append(time.monotonic())
+                if c[0] != "ip":  # a chave do endereço continua contando (pode ser compartilhado)
+                    self._estado.pop(c, None)
 
-    def acertou(self, *chaves: str):
-        with self._trava:
-            for c in chaves:
-                self._falhas.pop(c, None)
+
+def ip_do_cliente(endereco_direto: str, cabecalhos, modo_proxy: str | None) -> str:
+    """O IP de quem está usando o app.
+
+    Sem proxy, é o endereço da conexão. Atrás de um túnel ou proxy na mesma máquina, todas as
+    conexões chegam de 127.0.0.1; aí o IP real vem do cabeçalho que o proxy envia. O cabeçalho só é
+    aceito quando a conexão vem da própria máquina, para ninguém de fora inventar um IP.
+    """
+    if not modo_proxy:
+        return endereco_direto
+    try:
+        if not ipaddress.ip_address(endereco_direto).is_loopback:
+            return endereco_direto
+    except ValueError:
+        return endereco_direto
+    valor = ""
+    if modo_proxy == "cloudflare":
+        valor = (cabecalhos.get("CF-Connecting-IP") or "").strip()
+    elif modo_proxy == "x-forwarded-for":
+        # O último endereço da lista é o que o nosso proxy viu; os anteriores o cliente pode inventar.
+        partes = [x.strip() for x in (cabecalhos.get("X-Forwarded-For") or "").split(",") if x.strip()]
+        valor = partes[-1] if partes else ""
+    try:
+        return str(ipaddress.ip_address(valor))
+    except ValueError:
+        return endereco_direto
 
 
 # ---------------------------------------------------------------- API
@@ -341,9 +450,10 @@ class Api:
         self.rotas = []
         r = self._rota
         r("POST", r"/api/login", self.login, publica=True)
-        r("POST", r"/api/logout", self.logout)
-        r("GET", r"/api/eu", self.eu)
-        r("POST", r"/api/eu/senha", self.trocar_senha)
+        # Estas três funcionam mesmo com a senha temporária; o resto exige trocá-la antes.
+        r("POST", r"/api/logout", self.logout, com_senha_temporaria=True)
+        r("GET", r"/api/eu", self.eu, com_senha_temporaria=True)
+        r("POST", r"/api/eu/senha", self.trocar_senha, com_senha_temporaria=True)
         # alunos (professor)
         r("GET", r"/api/alunos", self.listar_alunos, professor=True)
         r("POST", r"/api/alunos", self.criar_aluno, professor=True)
@@ -371,13 +481,18 @@ class Api:
         r("DELETE", r"/api/atividades/(\d+)", self.excluir_atividade, professor=True)
         r("PUT", r"/api/atividades/(\d+)/entrega", self.entregar, aluno=True)
         r("PUT", r"/api/atividades/(\d+)/notas/(\d+)", self.dar_nota, professor=True)
+        # treino (prática de kana, vocabulário e partículas)
+        r("POST", r"/api/treino", self.registrar_treino, aluno=True)
+        r("GET", r"/api/treino/meu", self.meu_treino, aluno=True)
+        r("GET", r"/api/treino/turmas/(\d+)", self.treino_turma, professor=True)
+        r("GET", r"/api/treino/alunos/(\d+)", self.treino_aluno, professor=True)
 
-    def _rota(self, metodo, padrao, funcao, publica=False, professor=False, aluno=False):
-        self.rotas.append((metodo, re.compile(padrao + r"/?$"), funcao, publica, professor, aluno))
+    def _rota(self, metodo, padrao, funcao, publica=False, professor=False, aluno=False, com_senha_temporaria=False):
+        self.rotas.append((metodo, re.compile(padrao + r"/?$"), funcao, publica, professor, aluno, com_senha_temporaria))
 
     def tratar(self, metodo: str, caminho: str, dados: dict, token: str | None, ip: str):
         casou_caminho = False
-        for m, padrao, funcao, publica, professor, aluno in self.rotas:
+        for m, padrao, funcao, publica, professor, aluno, com_senha_temporaria in self.rotas:
             achou = padrao.match(caminho)
             if not achou:
                 continue
@@ -385,6 +500,8 @@ class Api:
             if m != metodo:
                 continue
             usuario = None if publica else self.autenticar(token)
+            if usuario and usuario["trocar_senha"] and not com_senha_temporaria:
+                raise ErroApi(403, "Troque a senha temporária antes de continuar.", codigo="trocar_senha")
             if professor and usuario["papel"] != "professor":
                 raise ErroApi(403, "Só o professor pode fazer isso.")
             if aluno and usuario["papel"] != "aluno":
@@ -427,9 +544,12 @@ class Api:
         senha = dados.get("senha")
         if not isinstance(senha, str) or not senha:
             raise ErroApi(400, "Preencha a senha.")
-        chaves = ("ip:" + ip, "u:" + usuario)
-        if self.limite.bloqueado(*chaves):
-            raise ErroApi(429, "Muitas tentativas erradas. Espere alguns minutos e tente de novo.")
+        chaves = self.limite.chaves(ip, usuario)
+        espera = self.limite.espera(*chaves)
+        if espera:
+            minutos = (espera + 59) // 60
+            quando = "1 minuto" if minutos <= 1 else f"{minutos} minutos"
+            raise ErroApi(429, f"Muitas tentativas erradas. Espere {quando} e tente de novo.")
         with self.banco.conexao() as con:
             linha = con.execute("SELECT * FROM usuarios WHERE usuario = ?", (usuario,)).fetchone()
             if not linha:
@@ -873,16 +993,191 @@ class Api:
         return {"ok": True}
 
 
+    # ---- treino
+
+    def _resposta_treino(self, r, hoje) -> dict:
+        if not isinstance(r, dict):
+            raise ErroApi(400, "Cada resposta do treino precisa ser um objeto.")
+        modulo = r.get("modulo")
+        if modulo not in MODULOS_TREINO:
+            raise ErroApi(400, "Módulo de treino desconhecido.")
+        item = r.get("item")
+        if not isinstance(item, str) or not RE_ITEM_TREINO[modulo].match(item):
+            raise ErroApi(400, "Item de treino inválido.")
+        resultado = r.get("resultado")
+        if resultado not in RESULTADOS_TREINO:
+            raise ErroApi(400, "O resultado deve ser certo, quase ou errado.")
+        licao = inteiro(r, "licao", minimo=1, maximo=50) if modulo == "vocab" else None
+        if modulo == "vocab" and licao is None:
+            raise ErroApi(400, "Informe a lição da palavra.")
+        caixa = inteiro(r, "caixa", minimo=1, maximo=5, opcional=False)
+        dia = r.get("dia")
+        if not isinstance(dia, str) or not RE_DIA.match(dia):
+            raise ErroApi(400, "Dia do treino inválido.")
+        try:
+            d = datetime.strptime(dia, "%Y-%m-%d").date()
+        except ValueError:
+            raise ErroApi(400, "Dia do treino inválido.")
+        # O dia vem do aparelho (fuso do aluno). Aceita respostas guardadas offline por até 30 dias.
+        if not (hoje - timedelta(days=30) <= d <= hoje + timedelta(days=1)):
+            raise ErroApi(400, "Dia do treino fora do intervalo aceito.")
+        return {"item": item, "modulo": modulo, "licao": licao, "resultado": resultado, "caixa": caixa, "dia": dia}
+
+    def registrar_treino(self, u, dados):
+        lote = dados.get("lote")
+        if not isinstance(lote, str) or not RE_LOTE.match(lote):
+            raise ErroApi(400, "Lote de treino inválido.")
+        respostas = dados.get("respostas")
+        if not isinstance(respostas, list) or not respostas:
+            raise ErroApi(400, "Envie a lista de respostas do treino.")
+        if len(respostas) > TREINO_LOTE_MAX:
+            raise ErroApi(400, f"Envie no máximo {TREINO_LOTE_MAX} respostas por vez.")
+        agora_dt = agora()
+        respostas = [self._resposta_treino(r, agora_dt.date()) for r in respostas]
+        quando = iso(agora_dt)
+        with self.banco.conexao() as con:
+            if con.execute("SELECT 1 FROM treino_lotes WHERE aluno_id = ? AND lote = ?", (u["id"], lote)).fetchone():
+                return {"ok": True, "repetido": True}
+            con.execute("INSERT INTO treino_lotes (aluno_id, lote, recebido_em) VALUES (?,?,?)", (u["id"], lote, quando))
+            con.execute("DELETE FROM treino_lotes WHERE recebido_em < ?", (iso(agora_dt - timedelta(days=60)),))
+            for r in respostas:
+                certo = int(r["resultado"] == "certo")
+                quase = int(r["resultado"] == "quase")
+                errado = int(r["resultado"] == "errado")
+                con.execute(
+                    "INSERT INTO treino_itens (aluno_id, item, modulo, licao, caixa, acertos, quase, erros, ultima_em) "
+                    "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (aluno_id, item) DO UPDATE SET "
+                    "modulo = excluded.modulo, licao = excluded.licao, caixa = excluded.caixa, "
+                    "acertos = acertos + excluded.acertos, quase = quase + excluded.quase, erros = erros + excluded.erros, "
+                    "ultima_em = excluded.ultima_em",
+                    (u["id"], r["item"], r["modulo"], r["licao"], r["caixa"], certo, quase, errado, quando),
+                )
+                con.execute(
+                    "INSERT INTO treino_dias (aluno_id, dia, revisoes, acertos) VALUES (?,?,1,?) "
+                    "ON CONFLICT (aluno_id, dia) DO UPDATE SET revisoes = revisoes + 1, acertos = acertos + excluded.acertos",
+                    (u["id"], r["dia"], certo),
+                )
+        return {"ok": True, "recebidas": len(respostas)}
+
+    def meu_treino(self, u, dados):
+        with self.banco.conexao() as con:
+            itens = con.execute("SELECT item, caixa, acertos, quase, erros FROM treino_itens WHERE aluno_id = ?", (u["id"],)).fetchall()
+        return {
+            "caixas": {r["item"]: r["caixa"] for r in itens},
+            "revisoes": sum(r["acertos"] + r["quase"] + r["erros"] for r in itens),
+            "acertos": sum(r["acertos"] for r in itens),
+        }
+
+    @staticmethod
+    def _grupo_treino(modulo, licao) -> str:
+        if modulo == "vocab":
+            return str(licao)
+        return "kana" if modulo == "kana" else "particulas"
+
+    def _resumo_treino(self, con, aluno_ids: list[int]) -> dict[int, dict]:
+        """Por aluno: totais, frequência e números por lição (vocabulário), kana e partículas."""
+        resumo = {a: {"ultima_em": None, "revisoes": 0, "acertos": 0, "quase": 0, "erros": 0,
+                      "dias_7": 0, "dias_30": 0, "revisoes_7": 0, "grupos": {}} for a in aluno_ids}
+        if not aluno_ids:
+            return resumo
+        marcas = ",".join("?" * len(aluno_ids))
+        for r in con.execute(
+                f"SELECT aluno_id, modulo, licao, COUNT(*) AS vistos, SUM(caixa >= {DOMINADO_CAIXA}) AS dominados, "
+                f"SUM(acertos) AS acertos, SUM(quase) AS quase, SUM(erros) AS erros, MAX(ultima_em) AS ultima_em "
+                f"FROM treino_itens WHERE aluno_id IN ({marcas}) GROUP BY aluno_id, modulo, licao", aluno_ids):
+            a = resumo[r["aluno_id"]]
+            g = a["grupos"].setdefault(self._grupo_treino(r["modulo"], r["licao"]),
+                                       {"vistos": 0, "dominados": 0, "acertos": 0, "quase": 0, "erros": 0})
+            for k in ("vistos", "dominados", "acertos", "quase", "erros"):
+                g[k] += r[k] or 0
+            for k in ("acertos", "quase", "erros"):
+                a[k] += r[k] or 0
+            if not a["ultima_em"] or r["ultima_em"] > a["ultima_em"]:
+                a["ultima_em"] = r["ultima_em"]
+        for a in resumo.values():
+            a["revisoes"] = a["acertos"] + a["quase"] + a["erros"]
+        hoje = agora().date()
+        de7, de30 = (hoje - timedelta(days=6)).isoformat(), (hoje - timedelta(days=29)).isoformat()
+        for r in con.execute(
+                f"SELECT aluno_id, SUM(dia >= ?) AS d7, SUM(dia >= ?) AS d30, "
+                f"SUM(CASE WHEN dia >= ? THEN revisoes ELSE 0 END) AS r7 "
+                f"FROM treino_dias WHERE aluno_id IN ({marcas}) GROUP BY aluno_id", [de7, de30, de7, *aluno_ids]):
+            a = resumo[r["aluno_id"]]
+            a["dias_7"], a["dias_30"], a["revisoes_7"] = r["d7"] or 0, r["d30"] or 0, r["r7"] or 0
+        return resumo
+
+    def treino_turma(self, u, dados, turma_id):
+        with self.banco.conexao() as con:
+            turma = self._turma(con, turma_id)
+            alunos = linhas(con.execute(
+                "SELECT u.id, u.nome, u.usuario FROM turma_alunos ta JOIN usuarios u ON u.id = ta.aluno_id "
+                "WHERE ta.turma_id = ? ORDER BY u.nome COLLATE NOCASE", (turma_id,)))
+            ids_ = [a["id"] for a in alunos]
+            resumo = self._resumo_treino(con, ids_)
+            mais_erradas = []
+            if ids_:
+                marcas = ",".join("?" * len(ids_))
+                mais_erradas = linhas(con.execute(
+                    f"SELECT item, modulo, licao, SUM(erros) AS erros, SUM(quase) AS quase, SUM(acertos) AS acertos, "
+                    f"COUNT(DISTINCT CASE WHEN erros > 0 THEN aluno_id END) AS alunos "
+                    f"FROM treino_itens WHERE aluno_id IN ({marcas}) GROUP BY item HAVING SUM(erros) > 0 "
+                    f"ORDER BY SUM(erros) DESC, SUM(quase) DESC, item LIMIT 15", ids_))
+        for a in alunos:
+            a["treino"] = resumo[a["id"]]
+        return {"turma": {"id": turma["id"], "nome": turma["nome"]}, "alunos": alunos, "mais_erradas": mais_erradas}
+
+    def treino_aluno(self, u, dados, aluno_id):
+        with self.banco.conexao() as con:
+            self._aluno_existe(con, aluno_id)
+            aluno = dict(con.execute("SELECT id, nome, usuario FROM usuarios WHERE id = ?", (aluno_id,)).fetchone())
+            aluno["turmas"] = linhas(con.execute(
+                "SELECT t.id, t.nome FROM turma_alunos ta JOIN turmas t ON t.id = ta.turma_id "
+                "WHERE ta.aluno_id = ? ORDER BY t.nome COLLATE NOCASE", (aluno_id,)))
+            resumo = self._resumo_treino(con, [aluno_id])[aluno_id]
+            mais_erradas = linhas(con.execute(
+                "SELECT item, modulo, licao, caixa, acertos, quase, erros, ultima_em FROM treino_itens "
+                "WHERE aluno_id = ? AND (erros > 0 OR quase > 0) "
+                "ORDER BY erros DESC, quase DESC, acertos ASC, item LIMIT 20", (aluno_id,)))
+            desde = (agora().date() - timedelta(days=29)).isoformat()
+            dias = linhas(con.execute(
+                "SELECT dia, revisoes, acertos FROM treino_dias WHERE aluno_id = ? AND dia >= ? ORDER BY dia",
+                (aluno_id, desde)))
+        return {"aluno": aluno, "treino": resumo, "mais_erradas": mais_erradas, "dias": dias}
+
+
 # ---------------------------------------------------------------- HTTP
+
+# Cabeçalhos de proteção das páginas. O app usa scripts e estilos no próprio HTML, daí o 'unsafe-inline';
+# o resto fecha o que dá: só fala com o próprio servidor, não abre dentro de outro site e não envia o
+# endereço da página para links externos (como o da aula ou do Discord).
+CABECALHOS_PAGINA = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+        "object-src 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+}
+
 
 class Manipulador(BaseHTTPRequestHandler):
     api: Api = None  # type: ignore[assignment]
     origens: list[str] = ["*"]
+    modo_proxy: str | None = None
     server_version = "Nihongo"
     sys_version = ""
+    # Fecha conexões paradas (cliente lento ou que não termina de enviar o pedido).
+    timeout = TEMPO_LIMITE_CONEXAO
+
+    def ip_cliente(self) -> str:
+        return ip_do_cliente(self.client_address[0], self.headers, self.modo_proxy)
 
     def log_message(self, formato, *args):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), formato % args))
+        ip = self.ip_cliente() if getattr(self, "headers", None) is not None else self.client_address[0]
+        sys.stderr.write("%s - %s\n" % (ip, formato % args))
 
     def _cors(self):
         origem = self.headers.get("Origin")
@@ -906,6 +1201,7 @@ class Manipulador(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(dados)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self._cors()
         self.end_headers()
         self.wfile.write(dados)
@@ -920,8 +1216,15 @@ class Manipulador(BaseHTTPRequestHandler):
         caminho = urlsplit(self.path).path
         try:
             dados = {}
-            tamanho = int(self.headers.get("Content-Length") or 0)
+            try:
+                tamanho = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                tamanho = -1
+            if tamanho < 0:
+                self.close_connection = True
+                raise ErroApi(400, "Tamanho do envio inválido.")
             if tamanho > CORPO_MAX:
+                self.close_connection = True
                 raise ErroApi(413, "Envio grande demais.")
             if tamanho:
                 try:
@@ -934,10 +1237,13 @@ class Manipulador(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization", "")
             if auth.startswith("Bearer "):
                 token = auth[7:].strip() or None
-            resposta = self.api.tratar(metodo, caminho, dados, token, self.client_address[0])
+            resposta = self.api.tratar(metodo, caminho, dados, token, self.ip_cliente())
             self._json(200, resposta)
         except ErroApi as e:
-            self._json(e.status, {"erro": e.mensagem})
+            corpo = {"erro": e.mensagem}
+            if e.codigo:
+                corpo["codigo"] = e.codigo
+            self._json(e.status, corpo)
         except Exception:  # noqa: BLE001 — nunca derruba o servidor por um pedido
             import traceback
             traceback.print_exc()
@@ -961,7 +1267,8 @@ class Manipulador(BaseHTTPRequestHandler):
         self.send_header("Content-Type", tipo)
         self.send_header("Content-Length", str(len(conteudo)))
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        for nome, valor in CABECALHOS_PAGINA.items():
+            self.send_header(nome, valor)
         self.end_headers()
         if not so_cabecalho:
             self.wfile.write(conteudo)
@@ -988,9 +1295,52 @@ class Manipulador(BaseHTTPRequestHandler):
         self._api("DELETE")
 
 
-def criar_servidor(banco: Banco, host: str, porta: int, origens: list[str]) -> ThreadingHTTPServer:
-    classe = type("ManipuladorNihongo", (Manipulador,), {"api": Api(banco), "origens": origens})
-    return ThreadingHTTPServer((host, porta), classe)
+class ServidorNihongo(ThreadingHTTPServer):
+    """ThreadingHTTPServer com um teto de conexões abertas ao mesmo tempo."""
+
+    daemon_threads = True
+
+    def __init__(self, endereco, manipulador, conexoes_max=CONEXOES_MAX):
+        self._vagas = threading.BoundedSemaphore(conexoes_max)
+        super().__init__(endereco, manipulador)
+
+    def process_request(self, request, client_address):
+        if not self._vagas.acquire(blocking=False):
+            # Lotado: recusa em vez de abrir mais uma thread.
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._vagas.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._vagas.release()
+
+
+def criar_servidor(banco: Banco, host: str, porta: int, origens: list[str], modo_proxy: str | None = None,
+                   conexoes_max: int = CONEXOES_MAX) -> ThreadingHTTPServer:
+    if modo_proxy not in (None, *MODOS_PROXY):
+        raise ValueError(f"modo de proxy desconhecido: {modo_proxy}")
+    classe = type("ManipuladorNihongo", (Manipulador,), {"api": Api(banco), "origens": origens, "modo_proxy": modo_proxy})
+    return ServidorNihongo((host, porta), classe, conexoes_max)
+
+
+def endereco_local(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------- linha de comando
@@ -1002,6 +1352,10 @@ def main(argv=None):
     p.add_argument("--porta", type=int, default=8000)
     p.add_argument("--origens", default="*",
                    help="origens permitidas para o app .exe/arquivo, separadas por vírgula (padrão: *)")
+    p.add_argument("--proxy", choices=MODOS_PROXY, default=None,
+                   help="use quando o servidor estiver atrás de um túnel ou proxy na mesma máquina: "
+                        "'cloudflare' (Cloudflare Tunnel) lê o IP real de CF-Connecting-IP; "
+                        "'x-forwarded-for' (Caddy, nginx) lê o último endereço de X-Forwarded-For")
     sub = p.add_subparsers(dest="comando")
 
     c = sub.add_parser("criar-professor", help="cria uma conta de professor")
@@ -1045,7 +1399,13 @@ def main(argv=None):
         sys.exit(e.mensagem)
 
     origens = [o.strip() for o in args.origens.split(",") if o.strip()] or ["*"]
-    servidor = criar_servidor(banco, args.host, args.porta, origens)
+    servidor = criar_servidor(banco, args.host, args.porta, origens, args.proxy)
+    if not endereco_local(args.host):
+        print("Aviso: o servidor está aceitando conexões de outras máquinas, sem HTTPS. Use só na rede local.\n"
+              "  Para os alunos entrarem pela internet, deixe o --host padrão (127.0.0.1) e use um túnel ou proxy\n"
+              "  com HTTPS na frente (veja 'Abrir para os alunos pela internet' no README).")
+        if args.proxy:
+            print("Aviso: com --proxy, o IP real só é lido de conexões vindas da própria máquina.")
     with banco.conexao() as con:
         if not con.execute("SELECT 1 FROM usuarios WHERE papel = 'professor'").fetchone():
             print("Aviso: ainda não há professor. Crie um com:\n"

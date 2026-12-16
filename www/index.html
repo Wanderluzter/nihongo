@@ -343,6 +343,20 @@ a.smallbtn{text-decoration:none;}
 .ptabela{border-collapse:collapse;width:100%;font-size:13px;}
 .ptabela th,.ptabela td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;}
 .ptabela th{font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);font-weight:600;}
+.ptabela a{color:var(--indigo);}
+.tjp{font-family:var(--font-display);font-size:15px;}
+.tmapa td.tcel{text-align:center;font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);}
+.tcel.n1{background:var(--indigo-soft);color:var(--ink);}
+.tcel.n2{background:#B9C9DE;color:var(--ink);}
+.tcel.n3{background:#7F9CC2;color:#fff;}
+.tcel.n4{background:var(--indigo);color:#fff;}
+.statrow{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;}
+.ttira{display:grid;grid-template-columns:repeat(30,1fr);gap:3px;max-width:520px;margin-top:6px;}
+.tdia{aspect-ratio:1;border-radius:3px;background:var(--paper-2);}
+.tdia.n1{background:var(--moss-soft);}
+.tdia.n2{background:#BFCBA9;}
+.tdia.n3{background:#8FA270;}
+.tdia.n4{background:var(--moss);}
 .ptabela .ptipo{margin:0;}
 .pclicavel{cursor:pointer;}
 .pclicavel:hover{background:var(--paper);}
@@ -727,19 +741,22 @@ let catalogIndex = 0;
 let vocabCatalogLesson = 1;
 let vocabCatalogSearch = '';
 
+/* Aluno logado: o progresso fica no servidor, com uma cópia local por aluno (chaveProgresso, em portal.js).
+   Quem estuda sem entrar usa as chaves de sempre, só neste navegador. */
 async function loadProgress(){
+  BOXES = {}; STATS = {reviews:0, stamps:0};
   try{
-    const b = localStorage.getItem('nihongo-boxes');
-    if(b) BOXES = JSON.parse(b);
+    const b = localStorage.getItem(chaveProgresso('nihongo-boxes'));
+    if(b) BOXES = JSON.parse(b) || {};
   }catch(e){ BOXES = {}; }
   try{
-    const s = localStorage.getItem('nihongo-stats');
-    if(s) STATS = JSON.parse(s);
+    const s = localStorage.getItem(chaveProgresso('nihongo-stats'));
+    if(s) STATS = JSON.parse(s) || {reviews:0, stamps:0};
   }catch(e){ STATS = {reviews:0, stamps:0}; }
 }
 async function saveProgress(){
-  try{ localStorage.setItem('nihongo-boxes', JSON.stringify(BOXES)); }catch(e){}
-  try{ localStorage.setItem('nihongo-stats', JSON.stringify(STATS)); }catch(e){}
+  try{ localStorage.setItem(chaveProgresso('nihongo-boxes'), JSON.stringify(BOXES)); }catch(e){}
+  try{ localStorage.setItem(chaveProgresso('nihongo-stats'), JSON.stringify(STATS)); }catch(e){}
 }
 function getBox(id){ return BOXES[id] || 1; }
 function setBox(id, b){ BOXES[id] = Math.max(1, Math.min(5, b)); }
@@ -757,7 +774,7 @@ function buildItems(){
     }));
   } else if(currentModule==='vocab'){
     items = VOCAB.filter(v=>sel.lessons.has(v.lesson)).map(v=>({
-      id:v.id, front:v.term, back:v.t, answer:v.t, speak:cleanForSpeech(v.term), tag:'Lição '+v.lesson, module:'vocab'
+      id:v.id, front:v.term, back:v.t, answer:v.t, speak:cleanForSpeech(v.term), tag:'Lição '+v.lesson, module:'vocab', licao:v.lesson
     }));
   } else if(currentModule==='particles'){
     let list=[];
@@ -772,7 +789,7 @@ function buildItems(){
       id:'k-'+(i<HIRAGANA.length?'hira':'kata')+'-'+k[0], front:k[0], back:k[1], answer:k[1], speak:k[0],
       tag:(i<HIRAGANA.length?'Hiragana':'Katakana'), module:'kana'
     }));
-    let vocabList = VOCAB.map(v=>({id:v.id, front:v.term, back:v.t, answer:v.t, speak:cleanForSpeech(v.term), tag:'Lição '+v.lesson, module:'vocab'}));
+    let vocabList = VOCAB.map(v=>({id:v.id, front:v.term, back:v.t, answer:v.t, speak:cleanForSpeech(v.term), tag:'Lição '+v.lesson, module:'vocab', licao:v.lesson}));
     let partList=[];
     PARTICLES.forEach((p,pi)=>p.ex.forEach((e,ei)=>partList.push({
       id:'p-'+pi+'-'+ei, front:e[0], back:p.p+'　—　'+e[1], answer:p.p,
@@ -884,7 +901,7 @@ function advanceCard(){
   session.showStrokes=false;
   session.checked=false;
   session.typedResult=null;
-  if(session.idx>=session.queue.length){ view='summary'; }
+  if(session.idx>=session.queue.length){ view='summary'; enviarTreino(); }
   render();
 }
 
@@ -897,6 +914,7 @@ function rate(level){
   setBox(it.id, b);
   STATS.reviews++;
   saveProgress();
+  registrarTreino(it, level==='again' ? 'errado' : level==='mid' ? 'quase' : 'certo');
   advanceCard();
 }
 
@@ -917,6 +935,7 @@ function continueTyped(){
   setBox(it.id, b);
   STATS.reviews++;
   saveProgress();
+  registrarTreino(it, session.typedResult ? 'certo' : 'errado');
   advanceCard();
 }
 
@@ -1165,6 +1184,7 @@ function renderSummary(){
       <div><b>${STATS.stamps}</b>selos no total</div>
     </div>
     <button class="cta" onclick="startSession()">Praticar mais um pouco</button>
+    ${avisoTreinoSalvo()}
   </div>`;
 }
 

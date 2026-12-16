@@ -2,7 +2,9 @@
 
     python -m unittest discover -s server -v
 """
+import datetime
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -16,11 +18,13 @@ servidor.PBKDF2_ITERACOES = 1_000  # deixa os testes rápidos
 
 
 class ApiTeste(unittest.TestCase):
+    modo_proxy = None
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.banco = servidor.Banco(Path(self.tmp.name) / "teste.db")
         self.banco.criar_usuario("professor", "Leo", "leo", "senha-do-prof")
-        self.srv = servidor.criar_servidor(self.banco, "127.0.0.1", 0, ["*"])
+        self.srv = servidor.criar_servidor(self.banco, "127.0.0.1", 0, ["*"], self.modo_proxy)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.prof = self.entrar("leo", "senha-do-prof")
@@ -30,10 +34,12 @@ class ApiTeste(unittest.TestCase):
         self.srv.server_close()
         self.tmp.cleanup()
 
-    def pedir(self, metodo, caminho, corpo=None, token=None, esperado=200):
+    def pedir(self, metodo, caminho, corpo=None, token=None, esperado=200, cabecalhos=None):
         dados = json.dumps(corpo).encode() if corpo is not None else None
         req = urllib.request.Request(self.base + caminho, data=dados, method=metodo)
         req.add_header("Content-Type", "application/json")
+        for k, v in (cabecalhos or {}).items():
+            req.add_header(k, v)
         if token:
             req.add_header("Authorization", "Bearer " + token)
         try:
@@ -52,6 +58,9 @@ class ApiTeste(unittest.TestCase):
         token = self.entrar(usuario, r["senha_temporaria"])
         eu = self.pedir("GET", "/api/eu", token=token)["usuario"]
         self.assertTrue(eu["trocar_senha"])
+        # Com a senha temporária, o servidor só deixa trocar a senha (ou sair).
+        r403 = self.pedir("GET", "/api/turmas", token=token, esperado=403)
+        self.assertEqual(r403["codigo"], "trocar_senha")
         self.pedir("POST", "/api/eu/senha", {"atual": r["senha_temporaria"], "nova": "nova-senha-1"}, token)
         self.assertFalse(self.pedir("GET", "/api/eu", token=token)["usuario"]["trocar_senha"])
         return r["aluno"]["id"], token
@@ -68,10 +77,223 @@ class ApiTeste(unittest.TestCase):
         self.pedir("POST", "/api/logout", {}, aluno)
         self.pedir("GET", "/api/eu", token=aluno, esperado=401)
 
-    def test_bloqueia_depois_de_muitas_tentativas(self):
-        for _ in range(servidor.LimiteLogin.MAX_FALHAS):
-            self.pedir("POST", "/api/login", {"usuario": "leo", "senha": "errada"}, esperado=401)
-        self.pedir("POST", "/api/login", {"usuario": "leo", "senha": "senha-do-prof"}, esperado=429)
+    def errar_senha(self, usuario, vezes, esperado=401, cabecalhos=None):
+        for _ in range(vezes):
+            self.pedir("POST", "/api/login", {"usuario": usuario, "senha": "errada"}, esperado=esperado, cabecalhos=cabecalhos)
+
+    def test_bloqueia_quem_erra_a_senha_sem_travar_os_outros(self):
+        self.novo_aluno("Ana", "ana")
+        self.errar_senha("leo", servidor.LimiteLogin.LIMITES["ipu"])
+        # A mesma pessoa (mesmo IP, mesmo usuário) precisa esperar, mesmo com a senha certa...
+        r = self.pedir("POST", "/api/login", {"usuario": "leo", "senha": "senha-do-prof"}, esperado=429)
+        self.assertIn("Espere", r["erro"])
+        # ...mas outro usuário, vindo do mesmo IP (todos atrás de um túnel), entra normalmente.
+        self.entrar("ana", "nova-senha-1")
+
+    def test_espera_cresce_e_passa(self):
+        relogio = [1000.0]
+        lim = servidor.LimiteLogin(relogio=lambda: relogio[0])
+        ch = lim.chaves("1.2.3.4", "ana")
+        for _ in range(lim.LIMITES["ipu"] - 1):
+            lim.falhou(*ch)
+        self.assertEqual(lim.espera(*ch), 0)
+        lim.falhou(*ch)
+        self.assertEqual(lim.espera(*ch), lim.ESPERA_BASE)
+        lim.falhou(*ch)
+        self.assertEqual(lim.espera(*ch), lim.ESPERA_BASE * 2)
+        relogio[0] += lim.ESPERA_BASE * 2
+        self.assertEqual(lim.espera(*ch), 0)
+        # Muitas falhas não passam do teto.
+        for _ in range(20):
+            lim.falhou(*ch)
+        self.assertEqual(lim.espera(*ch), lim.ESPERA_MAX)
+        # Outro IP tentando a mesma conta não é afetado pela chave ip+usuário.
+        self.assertEqual(lim.espera(*lim.chaves("5.6.7.8", "bia")), 0)
+        # Acertar zera as chaves da conta.
+        relogio[0] += lim.ESPERA_MAX
+        lim.acertou(*ch)
+        self.assertEqual(lim.espera(*lim.chaves("9.9.9.9", "ana")), 0)
+
+    def test_muitas_contas_do_mesmo_ip_e_muitos_ips_na_mesma_conta(self):
+        relogio = [0.0]
+        lim = servidor.LimiteLogin(relogio=lambda: relogio[0])
+        for i in range(lim.LIMITES["ip"]):
+            lim.falhou(*lim.chaves("1.1.1.1", f"conta{i}"))
+        self.assertGreater(lim.espera(*lim.chaves("1.1.1.1", "outra")), 0)
+        self.assertEqual(lim.espera(*lim.chaves("2.2.2.2", "outra")), 0)
+        for i in range(lim.LIMITES["u"]):
+            lim.falhou(*lim.chaves(f"10.0.0.{i}", "alvo"))
+        self.assertGreater(lim.espera(*lim.chaves("10.0.1.1", "alvo")), 0)
+        # Depois da janela sem erros, tudo é esquecido.
+        relogio[0] += lim.JANELA + lim.ESPERA_MAX + 1
+        self.assertEqual(lim.espera(*lim.chaves("10.0.1.1", "alvo")), 0)
+
+    def test_ip_do_cliente(self):
+        f = servidor.ip_do_cliente
+        cab = {"CF-Connecting-IP": "203.0.113.7", "X-Forwarded-For": "1.1.1.1, 198.51.100.2"}
+        self.assertEqual(f("127.0.0.1", cab, None), "127.0.0.1")
+        self.assertEqual(f("127.0.0.1", cab, "cloudflare"), "203.0.113.7")
+        self.assertEqual(f("127.0.0.1", cab, "x-forwarded-for"), "198.51.100.2")
+        self.assertEqual(f("::1", cab, "cloudflare"), "203.0.113.7")
+        # Conexão de fora da máquina: o cabeçalho não vale (qualquer um poderia inventá-lo).
+        self.assertEqual(f("192.168.0.5", cab, "cloudflare"), "192.168.0.5")
+        # Cabeçalho ausente ou inválido: fica o endereço da conexão.
+        self.assertEqual(f("127.0.0.1", {"CF-Connecting-IP": "não é ip"}, "cloudflare"), "127.0.0.1")
+        self.assertEqual(f("127.0.0.1", {}, "x-forwarded-for"), "127.0.0.1")
+
+    def test_conteudo_com_tamanho_negativo_nao_prende_a_conexao(self):
+        with socket.create_connection(("127.0.0.1", self.srv.server_address[1]), timeout=5) as s:
+            s.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Length: -5\r\n\r\n")
+            resposta = s.recv(4096)
+        self.assertIn(b" 400 ", resposta.split(b"\r\n")[0] + b" ")
+
+    def test_cabecalhos_de_protecao_da_pagina(self):
+        with urllib.request.urlopen(self.base + "/") as r:
+            self.assertIn("frame-ancestors 'none'", r.headers["Content-Security-Policy"])
+            self.assertEqual(r.headers["X-Frame-Options"], "DENY")
+            self.assertEqual(r.headers["Referrer-Policy"], "no-referrer")
+
+    def test_senha_temporaria_so_permite_trocar_senha(self):
+        r = self.pedir("POST", "/api/alunos", {"nome": "Edu", "usuario": "edu"}, self.prof)
+        token = self.entrar("edu", r["senha_temporaria"])
+        for metodo, caminho in (("GET", "/api/atividades"), ("GET", "/api/aulas"), ("GET", "/api/treino/meu")):
+            self.assertEqual(self.pedir(metodo, caminho, token=token, esperado=403)["codigo"], "trocar_senha")
+        self.pedir("POST", "/api/treino", {"lote": "x" * 10, "respostas": []}, token, esperado=403)
+        self.pedir("POST", "/api/eu/senha", {"atual": r["senha_temporaria"], "nova": "senha-do-edu"}, token)
+        self.pedir("GET", "/api/atividades", token=token)
+        # Ao redefinir a senha, volta a exigir a troca.
+        aluno_id = r["aluno"]["id"]
+        nova = self.pedir("POST", f"/api/alunos/{aluno_id}/redefinir-senha", {}, self.prof)["senha_temporaria"]
+        token = self.entrar("edu", nova)
+        self.pedir("GET", "/api/atividades", token=token, esperado=403)
+        self.pedir("POST", "/api/logout", {}, token)
+
+    def test_atras_do_cloudflare_cada_aluno_tem_seu_ip(self):
+        srv = servidor.criar_servidor(self.banco, "127.0.0.1", 0, ["*"], "cloudflare")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base, self.base = self.base, f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            lim = servidor.LimiteLogin.LIMITES
+            # Muitas falhas de vários "alunos" (IPs diferentes) não travam quem acerta de outro IP.
+            for i in range(lim["ip"] + 1):
+                self.pedir("POST", "/api/login", {"usuario": f"x{i}", "senha": "errada"}, esperado=401,
+                           cabecalhos={"CF-Connecting-IP": f"203.0.113.{i}"})
+            self.errar_senha("leo", lim["ipu"], cabecalhos={"CF-Connecting-IP": "198.51.100.9"})
+            self.pedir("POST", "/api/login", {"usuario": "leo", "senha": "senha-do-prof"}, esperado=429,
+                       cabecalhos={"CF-Connecting-IP": "198.51.100.9"})
+            self.pedir("POST", "/api/login", {"usuario": "leo", "senha": "senha-do-prof"},
+                       cabecalhos={"CF-Connecting-IP": "198.51.100.10"})
+        finally:
+            self.base = base
+            srv.shutdown()
+            srv.server_close()
+
+    # ---- treino
+
+    @staticmethod
+    def hoje():
+        return datetime.datetime.now(datetime.timezone.utc).date()
+
+    def resp(self, item, modulo, resultado, caixa, licao=None, dias_atras=0):
+        r = {"item": item, "modulo": modulo, "resultado": resultado, "caixa": caixa,
+             "dia": (self.hoje() - datetime.timedelta(days=dias_atras)).isoformat()}
+        if licao is not None:
+            r["licao"] = licao
+        return r
+
+    def test_treino_salvo_e_visivel_ao_professor(self):
+        turma = self.pedir("POST", "/api/turmas", {"nome": "Básico 1"}, self.prof)["turma"]
+        ana_id, ana = self.novo_aluno("Ana", "ana", turma["id"])
+        beto_id, beto = self.novo_aluno("Beto", "beto", turma["id"])
+        _, carla = self.novo_aluno("Carla", "carla")  # fora da turma
+
+        lote = [
+            self.resp("v10", "vocab", "certo", 2, licao=1),
+            self.resp("v10", "vocab", "certo", 3, licao=1),
+            self.resp("v10", "vocab", "certo", 4, licao=1),
+            self.resp("v11", "vocab", "errado", 1, licao=1),
+            self.resp("v11", "vocab", "errado", 1, licao=1),
+            self.resp("v40", "vocab", "quase", 1, licao=2, dias_atras=3),
+            self.resp("k-hira-あ", "kana", "certo", 2),
+            self.resp("p-0-1", "particles", "errado", 1, dias_atras=10),
+        ]
+        r = self.pedir("POST", "/api/treino", {"lote": "lote-ana-0001", "respostas": lote}, ana)
+        self.assertEqual(r["recebidas"], 8)
+        # Reenviar o mesmo lote (resposta perdida no caminho) não conta duas vezes.
+        self.assertTrue(self.pedir("POST", "/api/treino", {"lote": "lote-ana-0001", "respostas": lote}, ana)["repetido"])
+        self.pedir("POST", "/api/treino", {"lote": "lote-beto-001", "respostas": [
+            self.resp("v11", "vocab", "errado", 1, licao=1)]}, beto)
+        self.pedir("POST", "/api/treino", {"lote": "lote-carla-01", "respostas": [
+            self.resp("v11", "vocab", "errado", 1, licao=1)]}, carla)
+
+        # O aluno recebe as caixas de volta (outro aparelho continua de onde parou).
+        meu = self.pedir("GET", "/api/treino/meu", token=ana)
+        self.assertEqual(meu["caixas"], {"v10": 4, "v11": 1, "v40": 1, "k-hira-あ": 2, "p-0-1": 1})
+        self.assertEqual((meu["revisoes"], meu["acertos"]), (8, 4))
+
+        # Professor: visão da turma.
+        t = self.pedir("GET", f"/api/treino/turmas/{turma['id']}", token=self.prof)
+        por_nome = {a["nome"]: a["treino"] for a in t["alunos"]}
+        self.assertEqual(set(por_nome), {"Ana", "Beto"})
+        a = por_nome["Ana"]
+        self.assertEqual((a["revisoes"], a["acertos"], a["quase"], a["erros"]), (8, 4, 1, 3))
+        self.assertEqual(a["grupos"]["1"], {"vistos": 2, "dominados": 1, "acertos": 3, "quase": 0, "erros": 2})
+        self.assertEqual(a["grupos"]["2"]["vistos"], 1)
+        self.assertEqual(a["grupos"]["kana"]["acertos"], 1)
+        self.assertEqual(a["grupos"]["particulas"]["erros"], 1)
+        self.assertEqual((a["dias_7"], a["dias_30"]), (2, 3))
+        self.assertEqual(a["revisoes_7"], 7)
+        self.assertIsNotNone(a["ultima_em"])
+        self.assertEqual(por_nome["Beto"]["revisoes"], 1)
+        # A palavra que a turma mais erra vem primeiro, com quantos alunos erraram (a Carla não conta).
+        self.assertEqual(t["mais_erradas"][0]["item"], "v11")
+        self.assertEqual((t["mais_erradas"][0]["erros"], t["mais_erradas"][0]["alunos"]), (3, 2))
+
+        # Professor: detalhe do aluno.
+        d = self.pedir("GET", f"/api/treino/alunos/{ana_id}", token=self.prof)
+        self.assertEqual(d["aluno"]["turmas"][0]["nome"], "Básico 1")
+        self.assertEqual([x["item"] for x in d["mais_erradas"]], ["v11", "p-0-1", "v40"])
+        self.assertEqual(len(d["dias"]), 3)
+        self.assertEqual(d["treino"]["revisoes"], 8)
+
+        # Permissões.
+        self.pedir("GET", f"/api/treino/turmas/{turma['id']}", token=ana, esperado=403)
+        self.pedir("GET", f"/api/treino/alunos/{beto_id}", token=ana, esperado=403)
+        self.pedir("POST", "/api/treino", {"lote": "lote-prof-001", "respostas": lote}, self.prof, esperado=403)
+        self.pedir("GET", "/api/treino/meu", esperado=401)
+        self.pedir("GET", f"/api/treino/alunos/{self.pedir('GET', '/api/eu', token=self.prof)['usuario']['id']}",
+                   token=self.prof, esperado=404)
+
+        # Excluir o aluno apaga o treino dele.
+        self.pedir("DELETE", f"/api/alunos/{ana_id}", token=self.prof)
+        t = self.pedir("GET", f"/api/treino/turmas/{turma['id']}", token=self.prof)
+        self.assertEqual(t["mais_erradas"][0]["erros"], 1)
+
+    def test_treino_validacoes(self):
+        _, ana = self.novo_aluno("Ana", "ana")
+        ok = self.resp("v1", "vocab", "certo", 2, licao=1)
+        ruins = [
+            dict(ok, modulo="kanji"),
+            dict(ok, item="v1; DROP TABLE"),
+            dict(ok, item="k-hira-あ"),
+            dict(ok, resultado="talvez"),
+            dict(ok, caixa=9),
+            {k: v for k, v in ok.items() if k != "licao"},
+            dict(ok, dia="2020-01-01"),
+            dict(ok, dia="ontem"),
+            self.resp("k-hira-abc", "kana", "certo", 2),
+            "texto",
+        ]
+        for i, r in enumerate(ruins):
+            self.pedir("POST", "/api/treino", {"lote": f"lote-ruim-{i:03d}", "respostas": [ok, r]}, ana, esperado=400)
+        self.pedir("POST", "/api/treino", {"lote": "curto", "respostas": [ok]}, ana, esperado=400)
+        self.pedir("POST", "/api/treino", {"lote": "lote-vazio-01", "respostas": []}, ana, esperado=400)
+        self.pedir("POST", "/api/treino", {"lote": "lote-grande-1",
+                                           "respostas": [ok] * (servidor.TREINO_LOTE_MAX + 1)}, ana, esperado=400)
+        # Nada do que foi recusado ficou salvo, nem a resposta boa que veio junto.
+        self.assertEqual(self.pedir("GET", "/api/treino/meu", token=ana)["revisoes"], 0)
+        self.pedir("POST", "/api/treino", {"lote": "lote-bom-0001", "respostas": [ok, self.resp("k-kata-キャ", "kana", "quase", 1)]}, ana)
+        self.assertEqual(self.pedir("GET", "/api/treino/meu", token=ana)["revisoes"], 2)
 
     def test_validacoes(self):
         self.pedir("POST", "/api/turmas", {"nome": ""}, self.prof, esperado=400)
