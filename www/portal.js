@@ -65,10 +65,11 @@ function erro(e){ avisar('erro', h(e.message||String(e))); }
 
 /* ---------- servidor ---------- */
 function apiBase(){
+  // Aberto pelo endereço do app (na internet ou no servidor local): a API fica no mesmo endereço.
+  if(/^https?:$/.test(location.protocol)) return '';
+  // Aberto como arquivo (file://): é preciso dizer onde está o servidor.
   const salvo = localStorage.getItem(CHAVE_SERVIDOR);
-  if(salvo) return salvo.replace(/\/+$/,'');
-  if(/^https?:$/.test(location.protocol) && location.hostname!=='tauri.localhost') return '';
-  return null; // aberto como arquivo ou no .exe: é preciso dizer onde está o servidor
+  return salvo ? salvo.replace(/\/+$/,'') : null;
 }
 
 async function api(metodo, caminho, corpo){
@@ -254,7 +255,8 @@ function caixaAviso(){
 }
 
 function renderLogin(){
-  const precisaServidor = apiBase()===null || P.verServidor;
+  const comoArquivo = !/^https?:$/.test(location.protocol);
+  const precisaServidor = comoArquivo && (apiBase()===null || P.verServidor);
   return `
   <div class="top"><div class="brand"><div class="seal">日</div><div><h1>みんなの学習</h1><div class="sub">curso de japonês — Minna no Nihongo</div></div></div></div>
   <div class="panel plogin">
@@ -269,7 +271,7 @@ function renderLogin(){
     </form>
     <div class="plinks">
       <button class="smallbtn" onclick="P.estudarSemEntrar()">Estudar sem entrar</button>
-      ${precisaServidor?'':`<button class="smallbtn" onclick="P.mostrarServidor()">Trocar servidor</button>`}
+      ${comoArquivo && !precisaServidor?`<button class="smallbtn" onclick="P.mostrarServidor()">Trocar servidor</button>`:''}
     </div>
   </div>`;
 }
