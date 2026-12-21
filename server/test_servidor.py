@@ -1,9 +1,14 @@
 """Testes da API do servidor. Rodar da raiz do projeto:
 
     python -m unittest discover -s server -v
+
+Para rodar os mesmos testes num Postgres (precisa do psycopg), passe o endereço de um banco de teste,
+que será apagado: NIHONGO_TESTE_PG=postgresql://… python -m unittest discover -s server -v
 """
 import datetime
+import importlib.util
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -16,13 +21,29 @@ import servidor
 
 servidor.PBKDF2_ITERACOES = 1_000  # deixa os testes rápidos
 
+RAIZ = Path(__file__).resolve().parent.parent
+TESTE_PG = os.environ.get("NIHONGO_TESTE_PG", "").strip()
+TABELAS = ("login_falhas", "treino_lotes", "treino_dias", "treino_itens", "entregas", "atividade_alunos",
+           "atividades", "aulas", "turma_alunos", "turmas", "sessoes", "usuarios")
+
+
+def banco_de_teste(pasta):
+    """SQLite numa pasta temporária ou, com NIHONGO_TESTE_PG, um Postgres zerado."""
+    if not TESTE_PG:
+        return servidor.Banco(Path(pasta) / "teste.db")
+    import psycopg
+    with psycopg.connect(TESTE_PG) as con:
+        for t in TABELAS:
+            con.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
+    return servidor.BancoPostgres(TESTE_PG)
+
 
 class ApiTeste(unittest.TestCase):
     modo_proxy = None
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.banco = servidor.Banco(Path(self.tmp.name) / "teste.db")
+        self.banco = banco_de_teste(self.tmp.name)
         self.banco.criar_usuario("professor", "Leo", "leo", "senha-do-prof")
         self.srv = servidor.criar_servidor(self.banco, "127.0.0.1", 0, ["*"], self.modo_proxy)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -90,9 +111,20 @@ class ApiTeste(unittest.TestCase):
         # ...mas outro usuário, vindo do mesmo IP (todos atrás de um túnel), entra normalmente.
         self.entrar("ana", "nova-senha-1")
 
+    def limites(self, relogio):
+        """O limite na memória e o limite no banco (o que a API usa), com o mesmo relógio de teste."""
+        yield servidor.LimiteLogin(relogio=lambda: relogio[0])
+        with self.banco.conexao() as con:
+            con.execute("DELETE FROM login_falhas")
+        yield servidor.LimiteLoginBanco(self.banco, relogio=lambda: relogio[0])
+
     def test_espera_cresce_e_passa(self):
-        relogio = [1000.0]
-        lim = servidor.LimiteLogin(relogio=lambda: relogio[0])
+        for lim in self.limites(relogio := [1000.0]):
+            with self.subTest(limite=type(lim).__name__):
+                relogio[0] = 1000.0
+                self._espera_cresce_e_passa(lim, relogio)
+
+    def _espera_cresce_e_passa(self, lim, relogio):
         ch = lim.chaves("1.2.3.4", "ana")
         for _ in range(lim.LIMITES["ipu"] - 1):
             lim.falhou(*ch)
@@ -115,8 +147,12 @@ class ApiTeste(unittest.TestCase):
         self.assertEqual(lim.espera(*lim.chaves("9.9.9.9", "ana")), 0)
 
     def test_muitas_contas_do_mesmo_ip_e_muitos_ips_na_mesma_conta(self):
-        relogio = [0.0]
-        lim = servidor.LimiteLogin(relogio=lambda: relogio[0])
+        for lim in self.limites(relogio := [0.0]):
+            with self.subTest(limite=type(lim).__name__):
+                relogio[0] = 0.0
+                self._muitas_contas(lim, relogio)
+
+    def _muitas_contas(self, lim, relogio):
         for i in range(lim.LIMITES["ip"]):
             lim.falhou(*lim.chaves("1.1.1.1", f"conta{i}"))
         self.assertGreater(lim.espera(*lim.chaves("1.1.1.1", "outra")), 0)
@@ -140,6 +176,26 @@ class ApiTeste(unittest.TestCase):
         # Cabeçalho ausente ou inválido: fica o endereço da conexão.
         self.assertEqual(f("127.0.0.1", {"CF-Connecting-IP": "não é ip"}, "cloudflare"), "127.0.0.1")
         self.assertEqual(f("127.0.0.1", {}, "x-forwarded-for"), "127.0.0.1")
+        # Na Vercel, a plataforma escreve X-Real-IP / X-Forwarded-For; a conexão não vem da própria máquina.
+        self.assertEqual(f("169.254.1.1", {"X-Real-IP": "203.0.113.5"}, "vercel"), "203.0.113.5")
+        self.assertEqual(f("169.254.1.1", {"X-Forwarded-For": "203.0.113.6, 10.0.0.1"}, "vercel"), "203.0.113.6")
+        self.assertEqual(f("169.254.1.1", {}, "vercel"), "169.254.1.1")
+
+    def test_limite_de_login_vale_entre_copias_do_servidor(self):
+        # Na Vercel, cada pedido pode cair numa cópia nova do servidor; o limite fica no banco.
+        outra = servidor.criar_servidor(self.banco, "127.0.0.1", 0, ["*"], self.modo_proxy)
+        threading.Thread(target=outra.serve_forever, daemon=True).start()
+        base = self.base
+        try:
+            n = servidor.LimiteLogin.LIMITES["ipu"]
+            self.errar_senha("leo", n - 1)
+            self.base = f"http://127.0.0.1:{outra.server_address[1]}"
+            self.errar_senha("leo", 1)
+            self.pedir("POST", "/api/login", {"usuario": "leo", "senha": "senha-do-prof"}, esperado=429)
+        finally:
+            self.base = base
+            outra.shutdown()
+            outra.server_close()
 
     def test_conteudo_com_tamanho_negativo_nao_prende_a_conexao(self):
         with socket.create_connection(("127.0.0.1", self.srv.server_address[1]), timeout=5) as s:
@@ -392,6 +448,102 @@ class ApiTeste(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(self.base + caminho)
             self.assertEqual(ctx.exception.code, 404)
+
+
+
+def carregar_api_vercel():
+    spec = importlib.util.spec_from_file_location("nihongo_api_vercel", RAIZ / "api" / "index.py")
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+class VercelTeste(unittest.TestCase):
+    """O que vai para a Vercel: configuração, esquema do Postgres e a função de api/index.py."""
+
+    def test_vercel_json_tem_os_cabecalhos_de_protecao(self):
+        cfg = json.loads((RAIZ / "vercel.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["outputDirectory"], "www")
+        cab = {h["key"]: h["value"] for h in cfg["headers"][0]["headers"]}
+        self.assertEqual(cab, servidor.CABECALHOS_PAGINA)
+
+    def test_esquema_postgres(self):
+        cmds = servidor.esquema_postgres()
+        tudo = "\n".join(cmds)
+        self.assertNotIn("PRAGMA", tudo)
+        self.assertNotIn(" REAL", tudo)
+        self.assertIn("id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY", tudo)
+        for t in TABELAS:
+            self.assertIn(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY", cmds)
+
+    def test_sql_professor(self):
+        sql = servidor.sql_professor("Leo O'Hara", "Leo", "senha-do-prof")
+        self.assertIn("'Leo O''Hara', 'leo', 'pbkdf2_sha256$", sql)
+        self.assertNotIn("senha-do-prof", sql)
+        with self.assertRaises(servidor.ErroApi):
+            servidor.sql_professor("Leo", "leo", "curta")
+
+    def servir(self, classe):
+        from http.server import ThreadingHTTPServer
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), classe)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def pedir(self, url, corpo=None, token=None, cabecalhos=None):
+        req = urllib.request.Request(url, data=json.dumps(corpo).encode() if corpo is not None else None,
+                                     method="POST" if corpo is not None else "GET")
+        req.add_header("Content-Type", "application/json")
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        for k, v in (cabecalhos or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_funcao_sem_banco_configurado_avisa(self):
+        antes = {k: os.environ.pop(k, None) for k in ("DATABASE_URL", "POSTGRES_URL")}
+        try:
+            base = self.servir(carregar_api_vercel().handler)
+            status, r = self.pedir(base + "/api/index?__caminho=eu")
+            self.assertEqual(status, 503)
+            self.assertIn("DATABASE_URL", r["erro"])
+        finally:
+            for k, v in antes.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    @unittest.skipUnless(TESTE_PG, "precisa de NIHONGO_TESTE_PG")
+    def test_funcao_com_postgres(self):
+        banco = banco_de_teste(None)
+        banco.criar_usuario("professor", "Leo", "leo", "senha-do-prof")
+        os.environ["DATABASE_URL"] = TESTE_PG
+        self.addCleanup(os.environ.pop, "DATABASE_URL", None)
+        base = self.servir(carregar_api_vercel().handler)
+        ip = {"X-Real-IP": "203.0.113.20"}
+        # O endereço reescrito (como a regra de vercel.json manda) e o original funcionam.
+        status, r = self.pedir(base + "/api/index?__caminho=login", {"usuario": "leo", "senha": "senha-do-prof"}, cabecalhos=ip)
+        self.assertEqual(status, 200, r)
+        token = r["token"]
+        self.assertEqual(self.pedir(base + "/api/eu", token=token)[1]["usuario"]["papel"], "professor")
+        status, r = self.pedir(base + "/api/index?__caminho=turmas", {"nome": "Básico 1"}, token)
+        self.assertEqual(status, 200, r)
+        self.assertEqual(self.pedir(base + "/api/turmas", token=token)[1]["turmas"][0]["nome"], "Básico 1")
+        # Sem CORS: o site e a API ficam no mesmo endereço.
+        req = urllib.request.Request(base + "/api/eu", headers={"Origin": "https://outro.site", "Authorization": "Bearer " + token})
+        with urllib.request.urlopen(req) as resp:
+            self.assertIsNone(resp.headers.get("Access-Control-Allow-Origin"))
+        # O limite de senha errada usa o IP que a Vercel informa.
+        for _ in range(servidor.LimiteLogin.LIMITES["ipu"]):
+            self.assertEqual(self.pedir(base + "/api/login", {"usuario": "leo", "senha": "errada"}, cabecalhos=ip)[0], 401)
+        self.assertEqual(self.pedir(base + "/api/login", {"usuario": "leo", "senha": "senha-do-prof"}, cabecalhos=ip)[0], 429)
+        status, _ = self.pedir(base + "/api/login", {"usuario": "leo", "senha": "senha-do-prof"},
+                               cabecalhos={"X-Real-IP": "203.0.113.21"})
+        self.assertEqual(status, 200)
 
 
 if __name__ == "__main__":

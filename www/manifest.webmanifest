@@ -1,0 +1,14 @@
+{
+  "name": "みんなの学習 — Estudo de Japonês",
+  "short_name": "Nihongo",
+  "description": "Curso de japonês (Minna no Nihongo): aulas, atividades e prática de kana, vocabulário e partículas.",
+  "lang": "pt-BR",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ECE7DA",
+  "theme_color": "#AD3428",
+  "icons": [
+    {"src": "icone.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+  ]
+}

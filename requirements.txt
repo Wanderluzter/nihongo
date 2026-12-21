@@ -1,0 +1,2 @@
+# Só para o app publicado (Vercel + Postgres). O servidor local com SQLite não precisa de nada.
+psycopg[binary]>=3.2,<4

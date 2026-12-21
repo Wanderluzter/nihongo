@@ -1,0 +1,6 @@
+# Não envia para a Vercel o banco local nem arquivos de teste.
+server/*.db
+server/*.db-wal
+server/*.db-shm
+server/test_servidor.py
+__pycache__/
