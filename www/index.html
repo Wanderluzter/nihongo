@@ -389,7 +389,7 @@ footer{text-align:center;margin-top:34px;font-family:var(--font-mono);font-size:
 <script src="portal.js"></script>
 <script>
 /* ============================================================
-   DADOS — extraídos da apostila de vocabulário Minna no Nihongo I
+   DADOS — vocabulário das lições 1 a 25 do curso
    ============================================================ */
 
 const HIRAGANA = [
@@ -962,7 +962,7 @@ function renderHome(){
   const k = moduleStats('kana'), v = moduleStats('vocab'), p = moduleStats('particles');
   return `
   <div class="top">
-    <div class="brand"><div class="seal">日</div><div><h1>みんなの学習</h1><div class="sub">companion baseado no Minna no Nihongo I</div></div></div>
+    <div class="brand"><div class="seal">日</div><div><h1>みんなの学習</h1><div class="sub">estudo e prática do curso de japonês</div></div></div>
     ${portalTopoBtn()}
   </div>
   <div class="stats-strip">
@@ -981,7 +981,7 @@ function renderHome(){
     <button class="modcard mod-vocab" onclick="openModule('vocab')">
       <div class="tab">語</div>
       <h3>Vocabulário</h3>
-      <p>Palavras por lição, seguindo a ordem do Minna no Nihongo I (Lições 1–25).</p>
+      <p>Palavras por lição, seguindo a ordem do curso (Lições 1–25).</p>
       <div class="bar"><i style="width:${Math.round(v.mastered/v.total*100)}%"></i></div>
       <div class="prog">${v.mastered}/${v.total} dominadas</div>
     </button>
@@ -1009,7 +1009,7 @@ function renderHome(){
       <p>Uma sessão só, combinando kana, vocabulário de todas as lições e partículas.</p>
     </button>
   </div>
-  <footer>MVP de estudo — dados extraídos da apostila de vocabulário Minna no Nihongo I</footer>
+  <footer>MVP de estudo — vocabulário das lições 1 a 25 do curso</footer>
   `;
 }
 
@@ -1043,7 +1043,7 @@ function renderVocabSelect(){
   return `
   <div class="top"><h2>Vocabulário</h2><button class="backbtn" onclick="goHome()">← Início</button></div>
   <div class="panel">
-    <div class="desc">Escolha as lições do Minna no Nihongo I que quer revisar.</div>
+    <div class="desc">Escolha as lições que quer revisar.</div>
     <div class="rowbtns">
       <button class="smallbtn" onclick="selectAllLessons()">Selecionar todas</button>
       <button class="smallbtn" onclick="clearLessons()">Limpar seleção</button>

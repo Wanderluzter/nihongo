@@ -258,7 +258,7 @@ function renderLogin(){
   const comoArquivo = !/^https?:$/.test(location.protocol);
   const precisaServidor = comoArquivo && (apiBase()===null || P.verServidor);
   return `
-  <div class="top"><div class="brand"><div class="seal">日</div><div><h1>みんなの学習</h1><div class="sub">curso de japonês — Minna no Nihongo</div></div></div></div>
+  <div class="top"><div class="brand"><div class="seal">日</div><div><h1>みんなの学習</h1><div class="sub">curso de japonês</div></div></div></div>
   <div class="panel plogin">
     <h2>Entrar</h2>
     <div class="desc">Use o usuário e a senha que o professor passou para você.</div>
