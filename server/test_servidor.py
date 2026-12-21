@@ -465,7 +465,13 @@ class VercelTeste(unittest.TestCase):
         cfg = json.loads((RAIZ / "vercel.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["outputDirectory"], "www")
         cab = {h["key"]: h["value"] for h in cfg["headers"][0]["headers"]}
-        self.assertEqual(cab, servidor.CABECALHOS_PAGINA)
+        # Na Vercel, o app pode aparecer dentro do portfólio (leobotelho.vercel.app) e de nenhum outro site.
+        # X-Frame-Options não sabe liberar um site só, então fica de fora; quem decide é o frame-ancestors.
+        esperado = dict(servidor.CABECALHOS_PAGINA)
+        esperado.pop("X-Frame-Options")
+        esperado["Content-Security-Policy"] = esperado["Content-Security-Policy"].replace(
+            "frame-ancestors 'none'", "frame-ancestors 'self' https://leobotelho.vercel.app")
+        self.assertEqual(cab, esperado)
 
     def test_esquema_postgres(self):
         cmds = servidor.esquema_postgres()

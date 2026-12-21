@@ -50,7 +50,7 @@ O que continua valendo na Vercel:
 
 - O aluno recebe uma senha temporária e só consegue trocá-la (ou sair) antes de fazer qualquer outra coisa, mesmo chamando a API direto.
 - O limite de senhas erradas é o mesmo descrito abaixo, mas fica no banco (tabela `login_falhas`), então vale para todas as cópias da função e depois de cada deploy. O endereço de cada aluno vem do cabeçalho que a própria Vercel escreve.
-- HTTPS é da Vercel. Os cabeçalhos de proteção das páginas (`Content-Security-Policy`, `X-Frame-Options` e outros) estão no `vercel.json`, iguais aos do servidor local; um teste confere que os dois não se separam.
+- HTTPS é da Vercel. Os cabeçalhos de proteção das páginas (`Content-Security-Policy` e outros) estão no `vercel.json`, iguais aos do servidor local, com uma diferença: na Vercel, o app pode aparecer dentro do portfólio (`https://leobotelho.vercel.app`) e de nenhum outro site. Um teste confere que os dois não se separam. Para mudar o endereço do portfólio, troque-o no `frame-ancestors` do `vercel.json` e no teste.
 - Site e API ficam no mesmo endereço, então a função não libera pedidos de outros sites (sem CORS).
 - As tabelas são criadas com a segurança por linha (RLS) ligada e sem regras: só o usuário do `DATABASE_URL` as enxerga. No Supabase, isso impede que a API automática do projeto mostre os dados a quem tiver a chave pública dele.
 
