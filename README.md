@@ -1,6 +1,6 @@
 # Nihongo
 
-App web de estudo de japonês baseado no Minna no Nihongo I, para os alunos do curso. A página é um único `www/index.html` (HTML, CSS e JS, sem bibliotecas) mais o `www/portal.js` do login e do painel do curso. O servidor (`server/servidor.py`) guarda contas, turmas, atividades, notas e o treino dos alunos.
+App web de estudo de japonês para os alunos do curso, seguindo a ordem das lições das aulas. A página é um único `www/index.html` (HTML, CSS e JS, sem bibliotecas) mais o `www/portal.js` do login e do painel do curso. O servidor (`server/servidor.py`) guarda contas, turmas, atividades, notas e o treino dos alunos.
 
 Há dois jeitos de rodar:
 
@@ -20,7 +20,7 @@ No celular ou no computador, o aluno pode instalar o app pelo navegador ("Adicio
 - Kanji: reservado, ainda não implementado.
 - **Login e painel do curso** (precisa do servidor, veja abaixo):
   - **Professor**: turmas (com link da aula e link do chat do grupo no Discord), cadastro de alunos com senha temporária, atividades, tarefas e provas por turma ou só para alguns alunos, correção com nota e comentário, boletim da turma e cronograma de aulas (com repetição semanal).
-  - **Treino** (professor): o que cada aluno praticou na área Estudar. Por turma: último treino, dias de prática nos últimos 7 e 30 dias, respostas da semana, porcentagem de acerto, vocabulário, kana e partículas dominados, um mapa de palavras dominadas por lição do Minna no Nihongo e a lista do que a turma mais erra. Por aluno: atividade dos últimos 30 dias, números por lição e os itens em que ele mais erra.
+  - **Treino** (professor): o que cada aluno praticou na área Estudar. Por turma: último treino, dias de prática nos últimos 7 e 30 dias, respostas da semana, porcentagem de acerto, vocabulário, kana e partículas dominados, um mapa de palavras dominadas por lição e a lista do que a turma mais erra. Por aluno: atividade dos últimos 30 dias, números por lição e os itens em que ele mais erra.
   - **Aluno**: próxima aula com os botões "Entrar na aula" e "Chat do grupo", atividades pendentes, entrega de respostas, notas e cronograma. A aba Estudar abre os módulos de prática; cada resposta é salva na conta dele (se a internet cair, as respostas esperam no navegador e vão depois), e o progresso aparece igual em qualquer aparelho em que ele entrar.
   - Quem não quiser entrar pode usar "Estudar sem entrar": a prática funciona como antes, sem servidor, e nada vai para o professor. Esse progresso local não é misturado com o da conta.
 
